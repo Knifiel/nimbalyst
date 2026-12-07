@@ -12,8 +12,8 @@ import { logger } from '../utils/logger';
 import { shouldExcludeDir } from '../utils/fileFilters';
 import { isPathInWorkspace } from '../utils/workspaceDetection';
 import { validateWorkspaceWatchPath } from './workspaceWatchSafety';
-import { gitCommonDir, listIgnoredNestedRepositories } from '../utils/gitUtils';
 import { readGitExcludeRules, readGitExcludeRulesSync, resolveGlobalExcludesFile } from '../utils/gitExcludes';
+import { gitCommonDir, listIgnoredNestedRepositories } from '../utils/gitUtils';
 
 /**
  * .git is always ignored — it's an internal data structure, never user content.
@@ -88,6 +88,22 @@ const FALLBACK_IGNORE_PATTERNS = [
 /** Normalize a path to forward slashes for consistent Set comparisons across platforms. */
 function normalizeToForwardSlash(p: string): string {
   return p.replace(/\\/g, '/');
+}
+
+/**
+ * Folders that hold the user's own Markdown although projects ignore them:
+ * `nimbalyst-local/` keeps local plans and the default Local wiki, and is
+ * usually listed in `.gitignore` or `info/exclude`. On Linux chokidar never
+ * walks into a folder the `ignored` callback rejects, so a plan created there
+ * later would raise no event for project sync or change tracking. These folders
+ * are walked whatever the ignore rules say; their non-Markdown files are still
+ * filtered per event. Every other ignored folder is still pruned: walking them
+ * is what exhausted the inotify limit in #2014.
+ */
+const WALKED_IGNORED_DIRS = new Set(['nimbalyst-local']);
+
+function isInWalkedIgnoredDir(relativePath: string): boolean {
+  return normalizeToForwardSlash(relativePath).split('/').some(segment => WALKED_IGNORED_DIRS.has(segment));
 }
 
 function pathContainsExcludedDir(relativePath: string): boolean {
@@ -171,6 +187,12 @@ interface BusEntry {
   workspaceGitignoreFilter: Ignore;
   /** git's global excludes file, resolved once per watcher start: the sync loaders must not run git. */
   globalExcludesFile: string | null;
+  /** Each nested checkout's own global excludes file, once git has resolved it. */
+  excludesFileByRoot: Map<string, string | null>;
+  /** Nested checkouts whose global excludes file git is resolving. */
+  resolvingExcludesFor: Set<string>;
+  /** Paths the Linux `ignored` callback rejected for ignore rules; chokidar does not revisit them. */
+  prunedPaths: Set<string>;
   /** Lazily loaded nested-repo .gitignore filters, keyed by absolute git-root path. */
   nestedGitignoreCache: Map<string, Ignore>;
   /** Memoized git-root lookup keyed by directory, so the chokidar walk visits each ancestor at most once. */
@@ -359,6 +381,10 @@ function findGitRootForPathCached(
   return result;
 }
 
+function ignoredBy(filter: Ignore, relativePath: string): boolean {
+  return filter.ignores(relativePath) || filter.ignores(relativePath + '/');
+}
+
 /**
  * Whether `checkoutRoot` belongs to another repository than the workspace's: a
  * separate clone, or a linked worktree of another repo. The workspace's own
@@ -374,6 +400,17 @@ function isSeparateCheckout(checkoutRoot: string, entry: BusEntry): boolean {
     entry.separateCheckoutCache.set(checkoutRoot, separate);
   }
   return separate;
+}
+
+/**
+ * Whether `folder`, which the root's rules ignore, is a separate checkout and so
+ * kept. Asked again for each path inside a kept clone, so a known checkout root
+ * is answered from the cache without a stat.
+ */
+function isKeptCheckoutFolder(folder: string, entry: BusEntry): boolean {
+  if (!entry.workspaceCommonDir) return false;
+  return entry.separateCheckoutCache.get(folder) ??
+    (fs.existsSync(path.join(folder, '.git')) && isSeparateCheckout(folder, entry));
 }
 
 /**
@@ -396,27 +433,19 @@ function resyncCheckouts(entry: BusEntry): void {
   }).catch(error => logger.main.error('[WorkspaceEventBus] Nested checkout resync failed:', error));
 }
 
-function ignoredByNestedRepo(absolutePath: string, owningRoot: string, entry: BusEntry): boolean {
-  let nestedFilter = entry.nestedGitignoreCache.get(owningRoot);
-  if (!nestedFilter) {
-    nestedFilter = loadGitignoreFilterSync(owningRoot, entry.globalExcludesFile);
-    entry.nestedGitignoreCache.set(owningRoot, nestedFilter);
-  }
-  const rootRel = path.relative(owningRoot, absolutePath).split(path.sep).join('/');
-  if (rootRel === '' || rootRel.startsWith('..')) return false;
-  return nestedFilter.ignores(rootRel) || nestedFilter.ignores(rootRel + '/');
-}
-
 /**
- * Returns true if `absolutePath` is gitignored under either the workspace-root
- * `.gitignore` (existing behavior) or the nearest enclosing nested repo's
- * `.gitignore`. Honors the layout from issue #207, where a non-git workspace
- * root contains nested git repos with their own ignore rules.
+ * Returns true if git ignores `absolutePath` in the checkout that owns it.
+ * Honors the layout from issue #207, where the workspace root (a checkout or
+ * not) contains nested git repos with their own ignore rules. As in git, a
+ * nested checkout's files follow only that checkout's rules (its global
+ * excludes file, `info/exclude`, `.gitignore`), so its `.gitignore` negations
+ * win over a global pattern; the enclosing rules decide only whether the
+ * nested checkout's folder itself is ignored.
  *
- * When the workspace root is itself a repo, a separate checkout inside it
- * follows only its own rules, as in git: the enclosing repo's rules stop at the
- * checkout boundary. An umbrella repo ignores the clones it holds so its
- * history stays its own, yet their files are what the user edits.
+ * Unlike git, when the workspace root is itself a repo, the folder of a
+ * separate checkout that the root's rules ignore is kept. An umbrella repo
+ * ignores the clones it holds so its history stays its own, yet their files
+ * are what the user edits. The root's own linked worktrees stay ignored.
  */
 function isGitignoredScoped(
   absolutePath: string,
@@ -427,21 +456,71 @@ function isGitignoredScoped(
   if (wsRel === '' || wsRel.startsWith('..')) return false;
 
   const owningRoot = findGitRootForPathCached(absolutePath, workspaceAbs, entry.gitRootDirCache);
-  if (owningRoot && owningRoot !== workspaceAbs && isSeparateCheckout(owningRoot, entry)) {
-    return ignoredByNestedRepo(absolutePath, owningRoot, entry);
-  }
-
-  if (entry.workspaceGitignoreFilter.ignores(wsRel) ||
-      entry.workspaceGitignoreFilter.ignores(wsRel + '/')) {
+  if (!owningRoot || owningRoot === workspaceAbs) {
     // A separate checkout's own folder is never dropped, or the watcher would
-    // not descend into it. Checked only here, for paths already ignored, so the
-    // walk pays nothing extra for the rest.
-    return !(entry.workspaceCommonDir && fs.existsSync(path.join(absolutePath, '.git')) &&
-      isSeparateCheckout(absolutePath, entry));
+    // not descend into it. Checked only for paths already ignored.
+    return ignoredBy(entry.workspaceGitignoreFilter, wsRel) && !isKeptCheckoutFolder(absolutePath, entry);
   }
+  if (isGitignoredScoped(owningRoot, workspaceAbs, entry)) return true;
 
-  if (!owningRoot || owningRoot === workspaceAbs) return false;
-  return ignoredByNestedRepo(absolutePath, owningRoot, entry);
+  const rootRel = path.relative(owningRoot, absolutePath).split(path.sep).join('/');
+  if (rootRel === '' || rootRel.startsWith('..')) return false;
+  return ignoredBy(nestedGitignoreFilter(owningRoot, entry), rootRel);
+}
+
+function nestedGitignoreFilter(root: string, entry: BusEntry): Ignore {
+  let filter = entry.nestedGitignoreCache.get(root);
+  if (filter) return filter;
+  const resolved = entry.excludesFileByRoot.has(root);
+  filter = loadGitignoreFilterSync(root, resolved ? entry.excludesFileByRoot.get(root)! : entry.globalExcludesFile);
+  entry.nestedGitignoreCache.set(root, filter);
+  if (!resolved) resolveNestedExcludesFile(root, entry);
+  return filter;
+}
+
+/**
+ * `core.excludesFile` can differ per checkout (its own config, conditional
+ * includes), and resolving it runs git, which the synchronous `ignored`
+ * callback must not. Until git answers, a nested checkout uses the workspace's
+ * file, which is the same one unless its config says otherwise.
+ */
+function resolveNestedExcludesFile(root: string, entry: BusEntry): void {
+  if (entry.resolvingExcludesFor.has(root)) return;
+  entry.resolvingExcludesFor.add(root);
+  const generation = entry.lifecycle.health.generation;
+  void resolveGlobalExcludesFile(root).then(file => {
+    if (busEntries.get(entry.workspaceAbs) !== entry || entry.lifecycle.health.generation !== generation) return;
+    entry.resolvingExcludesFor.delete(root);
+    entry.excludesFileByRoot.set(root, file);
+    if (file === entry.globalExcludesFile) return;
+    entry.nestedGitignoreCache.delete(root);
+    // Ignore semantics changed; dropped-event replay is no longer valid.
+    entry.replayBuffer = [];
+    rewatchUnignoredPaths(entry);
+  }).catch(error => logger.main.error('[WorkspaceEventBus] Resolving a nested excludes file failed:', error));
+}
+
+/** Whether the Linux watcher should skip walking `filePath` because of ignore rules. */
+function prunedByIgnoreRules(filePath: string, relativePath: string, entry: BusEntry): boolean {
+  return isGitignoredScoped(filePath, entry.workspaceAbs, entry) &&
+    getGitignoreAction(filePath, entry) === 'drop' &&
+    !isInWalkedIgnoredDir(relativePath);
+}
+
+/**
+ * chokidar asks `ignored` about a path once, when its walk reaches it, and
+ * never walks a rejected folder again. When the rules stop ignoring a pruned
+ * path (a `.gitignore` edit, including one an overflow dropped), add it back,
+ * as the re-crawl after an overflow used to.
+ */
+function rewatchUnignoredPaths(entry: BusEntry): void {
+  const handle = entry.lifecycle.handle;
+  if (!handle) return;
+  for (const filePath of [...entry.prunedPaths]) {
+    if (prunedByIgnoreRules(filePath, path.relative(entry.workspaceAbs, filePath), entry)) continue;
+    entry.prunedPaths.delete(filePath);
+    if (fs.existsSync(filePath)) addNativeWatchPath(handle, filePath, isScanning(entry));
+  }
 }
 
 function isGitignoreFile(absolutePath: string): boolean {
@@ -461,7 +540,8 @@ function reloadGitignoreFiltersForPath(absolutePath: string, entry: BusEntry): b
   } else {
     const candidateRoot = path.dirname(normalizedPath);
     if (entry.nestedGitignoreCache.has(candidateRoot) || fs.existsSync(path.join(candidateRoot, '.git'))) {
-      entry.nestedGitignoreCache.set(candidateRoot, loadGitignoreFilterSync(candidateRoot, entry.globalExcludesFile));
+      entry.nestedGitignoreCache.delete(candidateRoot);
+      nestedGitignoreFilter(candidateRoot, entry);
       reloaded = true;
     }
   }
@@ -470,6 +550,7 @@ function reloadGitignoreFiltersForPath(absolutePath: string, entry: BusEntry): b
 
   // Ignore semantics changed; dropped-event replay is no longer valid.
   entry.replayBuffer = [];
+  rewatchUnignoredPaths(entry);
   gitignoreChangeHandler?.(entry.workspaceAbs);
   return true;
 }
@@ -543,7 +624,8 @@ export async function subscribe(
 
   const entry: BusEntry = {
     lifecycle: null!, expandedPaths: new Set(), listeners: new Map([[subscriberId, listener]]),
-    workspaceAbs: key, workspaceGitignoreFilter: ignore(), globalExcludesFile: null, nestedGitignoreCache: new Map(),
+    workspaceAbs: key, workspaceGitignoreFilter: ignore(), globalExcludesFile: null,
+    excludesFileByRoot: new Map(), resolvingExcludesFor: new Set(), prunedPaths: new Set(), nestedGitignoreCache: new Map(),
     gitRootDirCache: new Map(), workspaceCommonDir: null, separateCheckoutCache: new Map(),
     gitignoreBypassPaths: new Set(), bypassOwners: new Map(), replayBuffer: [],
   };
@@ -561,14 +643,20 @@ export async function subscribe(
     entry.workspaceGitignoreFilter = filter;
     entry.nestedGitignoreCache.clear();
     entry.gitRootDirCache.clear();
+    entry.excludesFileByRoot.clear();
+    entry.resolvingExcludesFor.clear();
+    entry.prunedPaths.clear();
     entry.workspaceCommonDir = workspaceCommonDir;
     entry.separateCheckoutCache.clear();
     entry.replayBuffer = [];
     const watcher = createWorkspaceNativeWatcher(key, current, fail,
       filePath => {
         const relative = path.relative(key, filePath);
-        return !!relative && (shouldIgnoreHardcoded(relative) ||
-          (isGitignoredScoped(filePath, key, entry) && getGitignoreAction(filePath, entry) === 'drop'));
+        if (!relative) return false;
+        if (shouldIgnoreHardcoded(relative)) return true;
+        if (!prunedByIgnoreRules(filePath, relative, entry)) return false;
+        entry.prunedPaths.add(filePath);
+        return true;
       },
       (type, filePath, observedAt) => deliverNativeEvent(entry, type, filePath, current, observedAt),
       ready,

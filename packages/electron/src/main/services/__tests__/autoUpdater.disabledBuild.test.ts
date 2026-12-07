@@ -27,14 +27,14 @@ vi.mock('electron-updater', () => ({ autoUpdater: mocks.updater }));
 vi.mock('electron', () => {
   const win = { isDestroyed: () => false, webContents: { getURL: () => 'app://index.html', send: mocks.send } };
   return {
-    app: { isPackaged: true },
+    app: { isPackaged: true, getVersion: () => '1.0.0', on: vi.fn() },
     BrowserWindow: { getFocusedWindow: () => win, getAllWindows: () => [win] },
     dialog: {},
   };
 });
 vi.mock('electron-log/main', () => ({ default: { transports: { file: {} }, info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 vi.mock('../../extensions/backendTerminals', () => ({ stopAllBackendTerminals: vi.fn() }));
-vi.mock('../../utils/store', () => ({ getReleaseChannel: () => 'stable', store: {} }));
+vi.mock('../../utils/store', () => ({ getReleaseChannel: () => 'stable', store: { get: vi.fn(), set: vi.fn(), delete: vi.fn() } }));
 vi.mock('../../utils/ipcRegistry', () => ({
   safeHandle: (name: string, fn: (...args: unknown[]) => unknown) => mocks.handlers.set(name, fn),
   safeOn: vi.fn(),
