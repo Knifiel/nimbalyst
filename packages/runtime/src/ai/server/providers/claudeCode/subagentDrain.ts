@@ -21,6 +21,7 @@ export interface SubagentTaskLike {
    * progress. Every other helper keys off status and `isBackgrounded`.
    */
   taskType?: string;
+  isBackgrounded?: boolean;
 }
 
 /** A tracked task as `activeTasks` holds it — status is written in place. */
@@ -37,6 +38,7 @@ export interface MutableSubagentTask extends SubagentTaskLike {
 // the background" and "Async agent launched successfully… The agent is
 // working in the background" (sub-agents) — so match all of them. NIM-1556.
 const BACKGROUND_LAUNCH_ACK = /running in (the )?background|working in the background|async agent launched/i;
+const SHELL_LAUNCH_ACK = /^Command (?:running in (?:the )?background with ID: ([\w-]+)\b|(?:did not complete within its \d+s timeout and )?was moved to the background \(ID: ([^\s)]+)\))/i;
 
 /**
  * Flatten tool_result content to searchable text. The SDK delivers it either
@@ -74,12 +76,21 @@ export function extractToolResultText(content: unknown): string {
  * flag that predates the command being moved to the background — the launch
  * acknowledgement text itself.
  */
-export function isBackgroundLaunchAcknowledgement(resultContent: unknown): boolean {
-  return BACKGROUND_LAUNCH_ACK.test(extractToolResultText(resultContent));
+export function isBackgroundLaunchAcknowledgement(resultContent: unknown, shellTaskId?: string): boolean {
+  const text = extractToolResultText(resultContent);
+  const shell = SHELL_LAUNCH_ACK.exec(text.trimStart());
+  if (shellTaskId !== undefined) return (shell?.[1] ?? shell?.[2]) === shellTaskId;
+  return !!shell || BACKGROUND_LAUNCH_ACK.test(text);
+}
+
+/** The shell id a Bash background-launch acknowledgement names, if it is one. */
+export function backgroundShellIdFromAcknowledgement(resultContent: unknown): string | null {
+  const shell = SHELL_LAUNCH_ACK.exec(extractToolResultText(resultContent).trimStart());
+  return shell?.[1] ?? shell?.[2] ?? null;
 }
 
 export function shouldSettleTaskFromToolResult(
-  task: { taskType?: string; isBackgrounded?: boolean; status: string },
+  task: { taskId?: string; taskType?: string; isBackgrounded?: boolean; status: string },
   resultContent: unknown,
 ): boolean {
   if (task.status !== 'running') return false;
@@ -90,7 +101,7 @@ export function shouldSettleTaskFromToolResult(
   // for. A stale `is_backgrounded: false` loses to the acknowledgement, which
   // is how a foreground-launched command that was auto-backgrounded still
   // reaches the drain without ever receiving a task_updated patch.
-  return !isBackgroundLaunchAcknowledgement(resultContent);
+  return !isBackgroundLaunchAcknowledgement(resultContent, task.taskType === 'local_bash' ? task.taskId : undefined);
 }
 
 /**
@@ -241,6 +252,7 @@ export interface TaskTerminalNotification {
    * fate on any run longer than the window. See GitHub #1355.
    */
   killedByTeardown?: boolean;
+  backgroundDeadlineReached?: boolean;
   /** How long the task had been running when it was killed, for the report. */
   elapsedMs?: number;
 }
@@ -252,7 +264,7 @@ function wasKilledByTeardown(n: TaskTerminalNotification): boolean {
 
 /** A notification worth telling the session about. */
 function isReportable(n: TaskTerminalNotification): boolean {
-  return n.status !== 'stopped' || wasKilledByTeardown(n);
+  return n.status !== 'stopped' || wasKilledByTeardown(n) || n.backgroundDeadlineReached === true;
 }
 
 /**
@@ -291,6 +303,11 @@ const CLOSED_PROCESS_NOTE =
   + ' If a task notification or hand-back just above was answered with "No response requested.",'
   + ' Claude Code inserted that reply because the process closed before you could answer: you did not write it,'
   + ' and that input is still unhandled.'
+  // #2079: the close also cancels that turn's in-flight tool calls, which the
+  // resumed CLI records as user interruptions or refusals.
+  + ' A tool call in that turn marked "[Request interrupted by user for tool use]", or answered with'
+  + ' "The user doesn\'t want to take this action right now", was cancelled by Nimbalyst closing the process:'
+  + ' the user did not decline it, so do not tell them they did; retry it if the work still needs it.'
   + ' A notice that one of these tasks "didn\'t finish before the previous session ended" refers to the closed process;'
   + ' the status listed here is the real outcome.';
 
@@ -313,6 +330,19 @@ export function buildTaskResultContinuationMessage(
   const killed = reportable.filter(wasKilledByTeardown);
 
   const lines = reportable.map(n => {
+    if (n.backgroundDeadlineReached) {
+      // Facts only: what stopped it, and what output exists. The agent decides
+      // what to do next, tools included. Re-running starts from the beginning.
+      const parts = [
+        `- "${n.description || n.taskId}": Claude Code stopped it when it reached its background time limit`
+        + (n.elapsedMs !== undefined ? `, after ${formatElapsed(n.elapsedMs)}` : '')
+        + ', before it finished on its own. Running it again starts it from the beginning.',
+      ];
+      parts.push(n.outputFile
+        ? `  Output written before the stop: ${n.outputFile}`
+        : '  No output file was reported.');
+      return parts.join('\n');
+    }
     const parts = wasKilledByTeardown(n)
       ? [
           `- "${n.description || n.taskId}" was KILLED at process exit`
@@ -419,7 +449,7 @@ export function shouldDeferTeardownForSubagents(hasRunning: boolean): boolean {
 }
 
 /**
- * Default bound on how long a backgrounded shell holds the prompt stream open
+ * Fallback bound on how long an unconfirmed shell holds the prompt stream open
  * after its turn ended.
  *
  * The grace timer this feeds is a NO-ACTIVITY stall detector: any SDK chunk
@@ -438,14 +468,14 @@ export const DEFAULT_SHELL_DRAIN_MS = 1_800_000;
 /**
  * Resolve the background-shell window, allowing an env override so tests can use
  * a short window instead of waiting out half an hour. Invalid / non-positive
- * values fall back to the default. Mirrors `resolveStreamStallMs`.
+ * values leave confirmed shells waiting for their terminal event.
  */
 export function resolveShellDrainMs(
   env: NodeJS.ProcessEnv = process.env,
-): number {
+): number | null {
   const raw = env.NIMBALYST_CC_SHELL_DRAIN_MS;
   const n = raw !== undefined ? Number(raw) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_SHELL_DRAIN_MS;
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 /**
@@ -460,12 +490,13 @@ export function resolveShellDrainMs(
  */
 export function resolvePromptEndDelay(
   tasks: Iterable<SubagentTaskLike>,
-  windows: { idle: number; subagent: number; shell: number },
-): number {
+  windows: { idle: number; subagent: number; shell: number | null },
+): number | null {
   let delay = windows.idle;
   for (const task of tasks) {
     if (task.status !== 'running') continue;
-    const window = task.taskType === 'local_bash' ? windows.shell : windows.subagent;
+    if (task.taskType === 'local_bash' && task.isBackgrounded && windows.shell === null) return null;
+    const window = task.taskType === 'local_bash' ? windows.shell ?? DEFAULT_SHELL_DRAIN_MS : windows.subagent;
     if (window > delay) delay = window;
   }
   return delay;

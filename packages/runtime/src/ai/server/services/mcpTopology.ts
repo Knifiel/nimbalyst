@@ -180,6 +180,7 @@ export const HOST_TOOLS: readonly string[] = [
   'list_recent_sessions',
   'schedule_wakeup',
   'update_session_board',
+  'update_session_boards',
   'list_citable_inputs',
   // Child-session orchestration (was nimbalyst-meta-agent)
   'create_session',
@@ -192,6 +193,10 @@ export const HOST_TOOLS: readonly string[] = [
   'get_session_result',
   'list_spawned_sessions',
   'list_worktrees',
+  // Listed with the orchestration tools, not app config: it must stay
+  // available wherever a session can be spawned, including the meta-agent
+  // profile, which drops the settings tools.
+  'ai_list_models',
   'consume_session_inbox',
   // NOTE: `applyDiff` / `streamContent` are intentionally NOT declared here.
   // They have live CallTool handlers (httpServer switch) + renderer IPC

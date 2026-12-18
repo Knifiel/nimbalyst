@@ -13,8 +13,9 @@ import { setGitRunTransport } from './runGit';
 let runner: GitRunner | null = null;
 
 /** Route `runGit` through the runner, which starts on the first call. */
-export function configureGitRunner(env: NodeJS.ProcessEnv = process.env): void {
-  if (runner) return;
+export function configureGitRunner(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): void {
+  // Only Linux pays the measured fork cost and supports the parent-death guard.
+  if (runner || platform !== 'linux') return;
   if (!isGitRunnerEnabled(env)) {
     logger.main.info(`[GitRunner] off (${GIT_RUNNER_KILL_SWITCH}=off): git runs in the main process`);
     return;
@@ -28,7 +29,7 @@ export function configureGitRunner(env: NodeJS.ProcessEnv = process.env): void {
   app.on('quit', shutdownGitRunner);
 }
 
-/** Kill the runner. Calls still pending finish in process; later calls run in process. */
+/** Cancel outstanding runner requests once quit is committed. */
 export function shutdownGitRunner(): void {
   app.removeListener('quit', shutdownGitRunner);
   setGitRunTransport(null);

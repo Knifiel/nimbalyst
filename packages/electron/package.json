@@ -1,6 +1,6 @@
 {
   "name": "@nimbalyst/electron",
-  "version": "0.85.2",
+  "version": "0.87.0",
   "private": true,
   "license": "MIT",
   "author": "Nimbalyst Team",
@@ -72,7 +72,7 @@
     "@nimbalyst/runtime": "workspace:*",
     "@nimbalyst/tracker-engine": "workspace:*",
     "@nimbalyst/tracker-schema": "workspace:*",
-    "@openai/codex-sdk": "^0.173.0",
+    "@openai/codex-sdk": "^0.177.1",
     "@revolist/react-datagrid": "4.21.4",
     "@revolist/revogrid": "4.21.4",
     "@types/glob": "^8.1.0",
@@ -163,7 +163,7 @@
     "autoprefixer": "^10.4.20",
     "bufferutil": "^4.1.0",
     "dotenv": "^16.6.1",
-    "electron": "45.4.1",
+    "electron": "45.7.0",
     "electron-builder": "^26.0.12",
     "electron-vite": "^4.0.0",
     "esbuild": "^0.25.12",
@@ -185,7 +185,7 @@
   "build": {
     "appId": "com.nimbalyst.electron",
     "productName": "Nimbalyst",
-    "electronVersion": "45.4.1",
+    "electronVersion": "45.7.0",
     "nodeGypRebuild": false,
     "buildDependenciesFromSource": false,
     "npmRebuild": true,
@@ -223,6 +223,7 @@
     "files": [
       "out",
       "icon.png",
+      "icon.ico",
       "nimbalyst-logo.png",
       "!node_modules/**/*",
       "node_modules/@anthropic-ai/claude-agent-sdk/**/*",
@@ -302,6 +303,10 @@
       {
         "from": "out/sqlite-recovery-verify-worker.bundle.js",
         "to": "sqlite-recovery-verify-worker.bundle.js"
+      },
+      {
+        "from": "out/sqlite-storage-analysis-worker.bundle.js",
+        "to": "sqlite-storage-analysis-worker.bundle.js"
       },
       {
         "from": "out/history-diff-worker.bundle.js",

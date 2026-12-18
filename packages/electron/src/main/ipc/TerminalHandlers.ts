@@ -5,7 +5,8 @@
  * Terminals are stored in a dedicated terminal store (not the AI sessions database).
  */
 
-import { BrowserWindow } from 'electron';
+import { BrowserWindow, clipboard } from 'electron';
+import { openTerminalWithPendingCommand } from '../services/terminalPendingCommand';
 import { getTerminalSessionManager } from '../services/TerminalSessionManager';
 import { getEnhancedPath } from '../services/shellEnvironment';
 import {
@@ -17,9 +18,10 @@ import {
 import { ensureClaudeCliSession, isClaudeCliInstalled } from '../services/ai/claudeCliLauncherSingleton';
 import { submitClaudeCliPromptProduction } from '../services/ai/claudeCliSubmitSingleton';
 import { switchClaudeCliModel } from '../services/ai/claudeCliModelSwitch';
+import { noteClaudeCliUserTerminalInput } from '../services/ai/claudeCliTurnTracker';
 import type { ClaudeCliDocumentContext } from '../services/ai/claudeCliPromptComposer';
 import type { ChatAttachment } from '@nimbalyst/runtime/ai/server/types';
-import { ShellDetector } from '../services/ShellDetector';
+import { ShellDetector, type ShellInfo } from '../services/ShellDetector';
 import { safeHandle } from '../utils/ipcRegistry';
 import { ulid } from 'ulid';
 import { AnalyticsService } from '../services/analytics/AnalyticsService';
@@ -85,10 +87,14 @@ export interface CreateTerminalPayload {
 
 /**
  * Creates a terminal of the workspace: the store entry and the PTY process.
- * Shared by the `terminal:create` IPC and main-process callers such as the
- * worktree setup step.
+ * Shared by the `terminal:create` IPC, the pending-command install path and
+ * main-process callers such as the worktree setup step.
  */
-export async function createWorkspaceTerminal(payload: CreateTerminalPayload) {
+export async function createWorkspaceTerminal(
+  payload: CreateTerminalPayload,
+  /** Only the install path passes this; ordinary terminals use the user's preference. */
+  shellOverride?: ShellInfo
+) {
   const manager = getTerminalSessionManager();
   try {
     const terminalId = ulid();
@@ -100,6 +106,7 @@ export async function createWorkspaceTerminal(payload: CreateTerminalPayload) {
       cwd: terminalCwd,
       workspacePath: payload.workspacePath,
       env: payload.env,
+      ...(shellOverride ? { shell: shellOverride } : {}),
     });
 
     const terminalInfo = manager.getTerminalInfo(terminalId);
@@ -187,12 +194,36 @@ export function registerTerminalHandlers(): void {
    * Create a new terminal
    * Creates both the store entry and the PTY process
    */
+  safeHandle('terminal:create', (_event, payload: CreateTerminalPayload) => createWorkspaceTerminal(payload));
+
+  /**
+   * Open a terminal with a command typed in but not submitted, for the user
+   * to read and run (the Antigravity CLI install). Nimbalyst
+   * never runs a remote install script itself. With no workspace there is no
+   * terminal to open, so the command goes to the clipboard instead.
+   */
   safeHandle(
-    'terminal:create',
-    async (
-      _event,
-      payload: CreateTerminalPayload
-    ) => createWorkspaceTerminal(payload)
+    'terminal:create-with-pending-command',
+    (_event, payload: { workspacePath?: string | null; command: string; title?: string }) =>
+      openTerminalWithPendingCommand(
+        {
+          // The Windows install command is PowerShell syntax, so this terminal
+          // is PowerShell whatever the user's default shell is.
+          createTerminal: (workspacePath, title) =>
+            createWorkspaceTerminal({ workspacePath, title }, ShellDetector.getWindowsPowerShell() ?? undefined),
+          destroyTerminal: async (workspacePath, terminalId) => {
+            if (manager.isTerminalActive(terminalId)) await manager.destroyTerminal(terminalId);
+            deleteTerminalInstance(workspacePath, terminalId);
+          },
+          copyToClipboard: (text) => clipboard.writeText(text),
+          terminal: {
+            onFirstPrompt: (id, cb) => manager.onFirstPrompt(id, cb),
+            onExit: (id, cb) => manager.onExit(id, cb),
+            write: (id, data) => manager.writeToTerminal(id, data),
+          },
+        },
+        payload
+      )
   );
 
   safeHandle('terminal:get-available-shells', async () => {
@@ -467,13 +498,17 @@ export function registerTerminalHandlers(): void {
     if (!sessionId || typeof sessionId !== 'string') {
       throw new Error('sessionId is required and must be a string');
     }
-    return manager.interruptClaudeCliTurn(sessionId);
+    // Only the Stop button sends this, so it also stops the session's queue
+    // and scheduled wakeups, like Stop on every other session (#1744).
+    const { stopClaudeCliTurn } = await import('../services/ai/stopSessionQueuedWork');
+    return stopClaudeCliTurn(sessionId, (id, options) => manager.interruptClaudeCliTurn(id, options));
   });
 
   /**
    * Write data to a terminal (user input)
    */
   safeHandle('terminal:write', async (_event, sessionId: string, data: string) => {
+    noteClaudeCliUserTerminalInput(sessionId, data);
     manager.writeToTerminal(sessionId, data);
     return { success: true };
   });

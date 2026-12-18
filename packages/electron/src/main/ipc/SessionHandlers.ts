@@ -20,6 +20,7 @@ import { parseJsonObjectColumn } from '../utils/jsonColumn';
 import type { SessionCreateResult } from '../../shared/ipc/types';
 import { AnalyticsService } from '../services/analytics/AnalyticsService';
 import { trackCreateAiSession } from '../services/analytics/sessionLaunchAnalytics';
+import { FEATURES, FeatureUsageService } from '../services/FeatureUsageService';
 import { SessionCommitService } from '../services/SessionCommitService';
 import { getSessionsForFile } from '../services/fileSessionLookup';
 import { normalizeSessionPhaseMetadataUpdate } from '../services/session/sessionPhaseTransition';
@@ -32,6 +33,8 @@ import { externalIdentityForSession } from '../services/externalSessions/Externa
 import { isLocalWikiItemId } from '../services/localWiki/localWikiItemIds';
 import { createTrailingSingleFlight } from '../utils/asyncCache';
 import { createUncommittedSessionLookup } from './uncommittedSessionLookup';
+import { TrayManager } from '../tray/TrayManager';
+import { forkClaudeProviderSession, forkSessionFromMessage } from '../services/ai/forkFromMessage';
 
 // Several listeners refresh the list on one event; eight identical calls in the
 // same millisecond each materialized every session row before the OOM abort.
@@ -178,6 +181,11 @@ export async function registerSessionHandlers() {
             // console.log('[SessionHandlers] Creating session with payload:', JSON.stringify(createPayload));
 
             await AISessionsRepository.create(createPayload);
+            // Tips gate on how many sessions the user has started. A workstream
+            // row is a grouping container, not a session the user worked in.
+            if (session.sessionType !== 'workstream') {
+                FeatureUsageService.getInstance().recordUsage(FEATURES.SESSION_CREATED);
+            }
             trackCreateAISession(provider, {
                 worktreeId: createPayload.worktreeId,
                 parentSessionId: (session.parentSessionId as string | null | undefined) ?? null,
@@ -219,6 +227,7 @@ export async function registerSessionHandlers() {
             force: true,
             markAsNamed: true,
         });
+        TrayManager.getInstance().onSessionTitleChanged(sessionId, title);
     });
 
     // Update session model
@@ -368,11 +377,21 @@ export async function registerSessionHandlers() {
     }) => {
         try {
             const { parentSessionId, branchPointMessageId, workspacePath } = payload;
-            const branchedSession = await sessionManager.branchSession(
-                parentSessionId,
-                branchPointMessageId,
-                workspacePath
-            );
+            // With a branch point this is "Fork from here" on a message (#2117):
+            // the provider conversation is forked now, at the clicked message.
+            const branchedSession = branchPointMessageId != null
+                ? await forkSessionFromMessage({
+                    db: database,
+                    getSession: (id) => AISessionsRepository.get(id),
+                    forkProviderSession: forkClaudeProviderSession,
+                    branchSession: (parentId, pointId, workspace, options) =>
+                        sessionManager.branchSession(parentId, pointId, workspace, options),
+                }, { parentSessionId, branchPointMessageId, workspacePath })
+                : await sessionManager.branchSession(
+                    parentSessionId,
+                    undefined,
+                    workspacePath
+                );
 
             // Notify all windows about the new branch
             const { BrowserWindow } = await import('electron');
@@ -385,7 +404,7 @@ export async function registerSessionHandlers() {
             return { success: true, session: branchedSession };
         } catch (error) {
             console.error('[SessionHandlers] Failed to branch session:', error);
-            return { success: false, error: String(error) };
+            return { success: false, error: error instanceof Error ? error.message : String(error) };
         }
     });
 
@@ -414,10 +433,11 @@ export async function registerSessionHandlers() {
     });
 
     // List sessions for workspace
-    safeHandle('sessions:list', (event, workspacePath: string, options?: { includeArchived?: boolean }) =>
-        sessionListFlight(`${workspacePath}\u0000${options?.includeArchived ? 1 : 0}`, () => listSessions(workspacePath, options)));
+    type ListOptions = { includeArchived?: boolean; includeUncommittedCounts?: boolean };
+    safeHandle('sessions:list', (event, workspacePath: string, options?: ListOptions) =>
+        sessionListFlight(`${workspacePath}\u0000${options?.includeArchived ? 1 : 0}\u0000${options?.includeUncommittedCounts !== false}`, () => listSessions(workspacePath, options)));
 
-    async function listSessions(workspacePath: string, options?: { includeArchived?: boolean }) {
+    async function listSessions(workspacePath: string, options?: ListOptions) {
         try {
             const startTime = performance.now();
             const entries = await AISessionsRepository.list(workspacePath, options);
@@ -429,9 +449,10 @@ export async function registerSessionHandlers() {
             // Uses cached git status and a query bounded to currently-uncommitted paths
             const uncommittedMap = new Map<string, number>();
             try {
-                const uncommittedFiles = await getCachedUncommittedFiles(workspacePath);
+                const uncommittedFiles = options?.includeUncommittedCounts === false
+                    ? undefined : await getCachedUncommittedFiles(workspacePath);
 
-                if (uncommittedFiles.size > 0) {
+                if (uncommittedFiles?.size) {
                     const fileToSession = await getSessionsForUncommittedFiles(workspacePath, uncommittedFiles);
                     // Every entry is, by construction, a currently-uncommitted file
                     fileToSession.forEach((sessionId) => {
@@ -456,7 +477,7 @@ export async function registerSessionHandlers() {
         event,
         parentSessionId: string,
         workspacePath: string,
-        options?: { includeArchived?: boolean }
+        options?: ListOptions
     ) => {
         try {
             if (await remoteSessions.get(parentSessionId, workspacePath)) {
@@ -484,9 +505,10 @@ export async function registerSessionHandlers() {
             // Uses cached git status and a query bounded to currently-uncommitted paths
             const uncommittedMap = new Map<string, number>();
             try {
-                const uncommittedFiles = await getCachedUncommittedFiles(workspacePath);
+                const uncommittedFiles = options?.includeUncommittedCounts === false
+                    ? undefined : await getCachedUncommittedFiles(workspacePath);
 
-                if (uncommittedFiles.size > 0) {
+                if (uncommittedFiles?.size) {
                     // Get the session IDs we care about (children of this parent)
                     const childSessionIds = new Set(rows.map((r: any) => r.id));
 
@@ -592,6 +614,7 @@ export async function registerSessionHandlers() {
             };
 
             await AISessionsRepository.create(createPayload as any);
+            FeatureUsageService.getInstance().recordUsage(FEATURES.SESSION_CREATED);
             // Always `workstream_child`: this handler exists only to parent a
             // session under another one, so the surface is knowable here and
             // does not need to be passed in.

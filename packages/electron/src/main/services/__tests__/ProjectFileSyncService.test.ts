@@ -10,7 +10,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, syml
 // share them), so a test can fail one path the way Node fails it. Every other
 // path, and every test that injects nothing, gets the real call.
 const fsMock = vi.hoisted(() => {
-  const names = ['stat', 'lstat', 'readFile', 'readdir', 'opendir', 'writeFile', 'mkdir', 'utimes'] as const;
+  const names = ['stat', 'lstat', 'access', 'readFile', 'readdir', 'opendir', 'writeFile', 'mkdir', 'utimes'] as const;
   const state = {
     names,
     real: {} as Record<(typeof names)[number], (...args: any[]) => any>,
@@ -98,6 +98,7 @@ vi.mock('../../database/PGLiteDatabaseWorker', () => ({
 }));
 
 import { ProjectFileSyncService } from '../ProjectFileSyncService';
+import { readLocalCopy } from '../projectFileSyncLocalState';
 import { dirtyEditorRegistry } from '../DirtyEditorRegistry';
 import { logger } from '../../utils/logger';
 
@@ -601,6 +602,12 @@ describe('ProjectFileSyncService.buildManifest', () => {
     await put('scratch/by-hand/notes.md', '# copy\n');
     await put('vendor/lib/.git', 'gitdir: ../../.git/modules/lib\n');
     await put('vendor/lib/README.md', '# submodule\n');
+
+    const { scanProjectSyncCandidatesInline } = await import('../sync/projectSyncScan');
+    const request = { root: tmpDir, extensions: ['.md'], names: [] };
+    const fallback = await scanProjectSyncCandidatesInline(request);
+    expect(await scanProjectSyncCandidatesInline(request, 'worker')).toEqual(fallback);
+
 
     const manifest = await (service as any).buildManifest(tmpDir, 'proj-enc', { seedBaseline: true });
     expect(manifest.map((f: any) => f.syncId).sort()).toEqual(
@@ -1197,8 +1204,8 @@ describe('ProjectFileSyncService with a synced doc it cannot read', () => {
     return err;
   }
 
-  type FsCall = 'stat' | 'lstat' | 'readFile' | 'readdir' | 'opendir';
-  const SYSCALL: Record<FsCall, string> = { stat: 'stat', lstat: 'lstat', readFile: 'open', readdir: 'scandir', opendir: 'opendir' };
+  type FsCall = 'stat' | 'lstat' | 'access' | 'readFile' | 'readdir' | 'opendir';
+  const SYSCALL: Record<FsCall, string> = { stat: 'stat', lstat: 'lstat', access: 'access', readFile: 'open', readdir: 'scandir', opendir: 'opendir' };
   /** Fail `call` for every path `match` accepts. Returns the paths it failed, so a test can prove it was hit. */
   function failFs(call: FsCall, match: (p: string) => boolean, code: string | undefined): string[] {
     const hits: string[] = [];
@@ -1355,7 +1362,7 @@ describe('ProjectFileSyncService with a synced doc it cannot read', () => {
       const docs = [];
       for (let i = 0; i < 20; i++) docs.push(await seed(path.join('docs', `d${i}.md`), `# ${i}\n`));
       const hitLists = code === 'EPERM'
-        ? (['stat', 'lstat', 'readFile', 'readdir', 'opendir'] as const).map((call) => failFs(call, underWs, 'EPERM'))
+        ? (['stat', 'lstat', 'access', 'readFile', 'readdir', 'opendir'] as const).map((call) => failFs(call, underWs, 'EPERM'))
         : [failFs('readFile', underWs, 'EMFILE')];
       expect(await (service as any).buildManifest(ws, 'proj', { seedBaseline: false })).toEqual([]);
       const before = docs.map((d) => stateOf(d.syncId));
@@ -1789,6 +1796,26 @@ describe('ProjectFileSyncService with a synced doc it cannot read', () => {
     });
   }
 
+  // A Windows folder ACL can allow attribute access (stat, access) and deny
+  // listing. Only a listing proves the root readable; anything less must keep
+  // a missing doc "unknown" rather than "absent", or a delete can follow.
+  it('PM-20 (listing denied, attributes allowed): a missing doc reads as unknown, not absent', async () => {
+    const a = await seed(path.join('docs', 'a.md'), '# A\n');
+    await rm(a.abs);
+    const denied = failFs('readdir', (p) => p === ws, 'EACCES');
+    expect(await readLocalCopy(a.abs, ws)).toEqual({ kind: 'unknown', code: 'EACCES', reason: 'root' });
+    expect(denied).toContain(ws);
+  });
+
+  it('PM-20 (listing denied after an ok): a cached ok root never turns a missing doc into absent', async () => {
+    const a = await seed(path.join('docs', 'a.md'), '# A\n');
+    const b = await seed(path.join('docs', 'b.md'), '# B\n');
+    expect((await readLocalCopy(a.abs, ws)).kind).toBe('present');
+    await rm(b.abs);
+    failFs('readdir', (p) => p === ws, 'EACCES');
+    expect(await readLocalCopy(b.abs, ws)).toMatchObject({ kind: 'unknown', reason: 'root' });
+  });
+
   it('PM-26 (absent): a deferred remote delete for a doc that is already gone still clears its sync state', async () => {
     const a = await seed(path.join('docs', 'a.md'), 'X\n');
     dirtyEditorRegistry.setDirty(a.abs, true);
@@ -1808,8 +1835,9 @@ describe('ProjectFileSyncService with a synced doc it cannot read', () => {
       if (how === 'renamed') await rename(ws, `${ws}-moved`);
       if (how === 'removed') await rm(ws, { recursive: true });
       const injected = how === 'unlistable'
-        ? { opendir: failFs('opendir', (p) => p === ws, 'EACCES'), readdir: failFs('readdir', (p) => p === ws, 'EACCES') }
+        ? { readdir: failFs('readdir', (p) => p === ws, 'EACCES') }
         : null;
+      fsMock.spies.opendir.mockClear();
       expect(await (service as any).buildManifest(ws, 'proj', { seedBaseline: false })).toEqual([]);
       fsMock.spies.writeFile.mockClear();
       fsMock.spies.mkdir.mockClear();
@@ -1825,8 +1853,9 @@ describe('ProjectFileSyncService with a synced doc it cannot read', () => {
       expect(warnings(ws)).toHaveLength(1);
       if (injected) {
         expect(injected.readdir).toContain(ws);
-        expect(injected.opendir).toContain(ws);
       }
+      // A Dir handle's completion callback is where Windows crash dumps fault (#2124); the probe never opens one.
+      expect(fsMock.spies.opendir).not.toHaveBeenCalled();
     });
   }
 

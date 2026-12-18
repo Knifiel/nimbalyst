@@ -47,7 +47,8 @@ import { flushNextClaudeCliQueuedPromptForSession } from './claudeCliQueueFlushS
 import { logger } from '../../utils/logger';
 import { getSettingsService } from '../SettingsService';
 import { subscribeProviderSettingsInvalidation } from './providerSettingsCacheInvalidation';
-import { findWindowByWorkspace, createWindow, isAppQuitting } from '../../window/WindowManager';
+import { findWindowByWorkspace, isAppQuitting } from '../../window/WindowManager';
+import { openProjectWindow } from '../../window/EmptyWindow';
 import {AnalyticsService} from "../analytics/AnalyticsService.ts";
 import {
   getAIProviderOverrides,
@@ -76,7 +77,8 @@ import { registerInitHandlers } from './ipc/registerInitHandlers';
 import { registerSessionHandlers } from './ipc/registerSessionHandlers';
 import { registerQueuedPromptHandlers } from './ipc/registerQueuedPromptHandlers';
 import { registerInteractivePromptHandlers } from './ipc/registerInteractivePromptHandlers';
-import { registerTurnControlHandlers } from './ipc/registerTurnControlHandlers';
+import { cancelSessionRequest, registerTurnControlHandlers } from './ipc/registerTurnControlHandlers';
+import { createInFlightCoalescer } from './coalesceInFlight';
 import { registerSettingsHandlers } from './ipc/registerSettingsHandlers';
 import { registerModelHandlers } from './ipc/registerModelHandlers';
 import { registerProjectSettingsHandlers } from './ipc/registerProjectSettingsHandlers';
@@ -97,12 +99,14 @@ import { publishQueuedPromptsToSync } from './queuedPromptSyncPublisher';
 import { onWorkspaceWindowAvailable } from '../../window/workspaceWindowAvailability';
 import { dispatchQueuedPromptToClaudeCli } from './claudeCliQueueDispatch';
 import { publishQueuedPromptClaim } from './queuedPromptClaimEvents';
+import { broadcastStoppedPrompts } from './stopSessionQueuedWork';
 import { canDispatchIntoDrain, isLeadTurnPending } from './drainFollowUp';
 import { hasLiveInteractivePrompt } from '../../mcp/tools/interactivePromptLiveness';
 import { isCommitProposalInFlight } from '@nimbalyst/runtime/ai/server/commitProposalInFlight';
 import { deferInterruptDuringCommit, deferUserSendNowDuringCommit } from './commitInterruptDeferral';
 import { ensureClaudeCliSession } from './claudeCliLauncherSingleton';
 import { countReportParts, formatReportFollowUp } from './reportFolding';
+import { isDeprecatedProvider } from '@nimbalyst/runtime/ai/retiredProviders';
 import {
   resolveProviderWorkflowCatalog,
   type ProviderWorkflowCatalog,
@@ -135,8 +139,7 @@ const CROSS_SESSION_WORKFLOW_CATALOGS: Partial<
     skills: [],
   }),
   // agy's catalog includes the workspace's own skills, so it is cached and
-  // read per workspace. Only consulted for `agy/*` models (see
-  // resolveProviderWorkflowCatalog), never for the language-server models.
+  // read per workspace.
   'antigravity-gemini-agent': (workspacePath) => {
     const details = GeminiCodingAgentProvider.getCachedSlashCommandDetails(workspacePath);
     return {
@@ -217,6 +220,12 @@ export class AIService {
     // Initialize mobile sync handler if sync is enabled
     this.mobileSync = new MobileSyncHandler({
       sessionManager: this.sessionManager,
+      cancelSessionTurn: (sessionId) => cancelSessionRequest({
+        analytics: this.analytics,
+        sessionsProcessingQueue: this.sessionsProcessingQueue,
+        publishQueueStateToSync: (id) => this.publishQueueStateToSync(id),
+        forceSessionIdleOnCancel: (id) => this.forceSessionIdleOnCancel(id),
+      }, sessionId),
       publishQueueStateToSync: (sessionId) => this.publishQueueStateToSync(sessionId),
       triggerQueuedPromptProcessingForSession: (sessionId, workspacePath, reason) =>
         this.triggerQueuedPromptProcessingForSession(sessionId, workspacePath, reason),
@@ -380,7 +389,7 @@ export class AIService {
     findWindow: (workspacePath) => findWindowByWorkspace(workspacePath),
     isDestroyed: (window) => window.isDestroyed(),
     workspaceExists: (workspacePath) => fs.existsSync(workspacePath),
-    createWindow: (workspacePath) => createWindow(false, true, workspacePath),
+    createWindow: (workspacePath) => openProjectWindow(workspacePath).window,
     waitForLoad: (window) =>
       new Promise<void>((resolve) => {
         window.webContents.once('did-finish-load', () => resolve());
@@ -565,13 +574,27 @@ export class AIService {
    * proposal still waiting on them instead of waiting for it (NIM-7642).
    * Meta-agent interrupts leave it unset.
    */
-  public async interruptCurrentTurn(
+  private readonly coalesceInterrupt = createInFlightCoalescer<string, InterruptCurrentTurnResult>();
+
+  public interruptCurrentTurn(
     sessionId: string,
     options: { userSendNow?: boolean } = {},
   ): Promise<InterruptCurrentTurnResult> {
     if (!sessionId) {
-      throw new Error('Session ID is required to interrupt');
+      return Promise.reject(new Error('Session ID is required to interrupt'));
     }
+    // Repeated Send now presses join the interrupt already in flight instead
+    // of sending another, which could stop the turn the first one started.
+    // Only requests with the same intent join: a user Send now closes a
+    // waiting commit proposal, an agent interrupt does not.
+    const key = `${sessionId}:${options.userSendNow ? 'user' : 'agent'}`;
+    return this.coalesceInterrupt(key, () => this.interruptCurrentTurnOnce(sessionId, options));
+  }
+
+  private async interruptCurrentTurnOnce(
+    sessionId: string,
+    options: { userSendNow?: boolean },
+  ): Promise<InterruptCurrentTurnResult> {
 
     const { AISessionsRepository } = await import('@nimbalyst/runtime/storage/repositories/AISessionsRepository');
     // #1682: an interrupt mid-commit makes the SDK report a rejection while the
@@ -939,6 +962,8 @@ export class AIService {
    * Check if a provider is enabled for a workspace, considering project-level overrides.
    */
   private isProviderEnabledForWorkspace(provider: string, workspacePath?: string): boolean {
+    // A deprecated provider cannot be turned on, globally or per project.
+    if (isDeprecatedProvider(provider)) return false;
     const providerSettings = this.getSettingsStore().get('providerSettings', {}) as any;
 
     // Claude Code is enabled by default (undefined means enabled).
@@ -1052,6 +1077,7 @@ export class AIService {
             childSessionId: sessionId,
             source,
             settledChildErrored,
+            automaticChildReporting: () => getSettingsService().get('ai.childReportingMode') === 'automatic',
             getSession: (id) => AISessionsRepository.get(id),
             getSessionStatus: (id) => getSessionStateManager().getSessionState(id)?.status,
             requestQueueDrive: (id, path) => this.requestQueueDrive(id, path, 'meta-agent'),
@@ -1085,6 +1111,8 @@ export class AIService {
         // The claimed row leaves the queue mobile sees; the publisher never throws.
         void this.publishQueueStateToSync(claimedSessionId);
       },
+      // A Stop covered rows this dispatch had claimed (#1744).
+      onPromptsStopped: (stoppedSessionId, rows) => broadcastStoppedPrompts(stoppedSessionId, rows),
       processingSet: this.sessionsProcessingQueue,
       queueStore,
       sendMessageHandler: this.sendMessageHandler,

@@ -199,7 +199,7 @@ export function registerAskUserQuestionAnswerHandler(
           logger.main.info(
             `[AIService] AskUserQuestion already answered without a live handler; ignoring repeat: ${questionId}`
           );
-          return { success: false, error: "Question already answered" };
+          return { success: false, alreadyAnswered: true, error: "Question already answered" };
         }
 
         // Issue #1116: terminalize the tool call BEFORE resuming. The live paths

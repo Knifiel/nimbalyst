@@ -1197,11 +1197,12 @@ export class GitWorktreeService {
    * Retire pending AI reviews for files that lived in a removed worktree.
    * Their paths can never resolve again, so the tags would sit pending
    * forever, inflating the pending counts (#1403). This marks them reviewed;
-   * the rows and their baselines stay in document_history.
+   * the rows and their baselines stay in document_history. The history
+   * manager retires them only while the directory is confirmed gone.
    */
   private async retirePendingReviews(worktreePath: string): Promise<void> {
     try {
-      const { count } = await historyManager.clearAllPending(worktreePath);
+      const count = await historyManager.retireRemovedWorktree(worktreePath);
       if (count > 0) {
         logger.info('Retired pending AI reviews for removed worktree', { worktreePath, count });
       }

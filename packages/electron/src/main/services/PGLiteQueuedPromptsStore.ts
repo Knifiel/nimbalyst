@@ -6,16 +6,29 @@
  */
 
 import { toMillis } from '../utils/timestampUtils';
+import { automaticChildUpdateFilter } from './ai/automaticChildUpdates';
 import type {
   AgentWakePromptOrigin,
   PromptProvenance,
 } from '@nimbalyst/runtime/ai/server/types';
 
+/**
+ * `error_message` of a row the user's Stop took out of the queue (#1744).
+ *
+ * Stored as status 'failed' with this exact message, and read back as status
+ * 'stopped'. Both database schemas pin `status` with a CHECK constraint, and
+ * widening it in SQLite means rebuilding the table, so the marker lives in the
+ * column that already describes why a row ended. Like 'failed', a stopped row
+ * is never claimed again and is pruned by `cleanup`.
+ */
+export const QUEUED_PROMPT_STOPPED_MESSAGE = 'Stopped by the user before it ran';
+
 export interface QueuedPrompt {
   id: string;
   sessionId: string;
   prompt: string;
-  status: 'pending' | 'executing' | 'completed' | 'failed';
+  /** 'stopped': taken out of the queue by a user Stop, never run (#1744). */
+  status: 'pending' | 'executing' | 'completed' | 'failed' | 'stopped';
   attachments?: any[];
   documentContext?: {
     filePath?: string;
@@ -76,6 +89,13 @@ export interface QueuedPromptsStore {
    * Returns the number of rows failed.
    */
   failAllPendingForSession(sessionId: string, errorMessage: string): Promise<number>;
+
+  /**
+   * Mark every pending row for a session stopped (#1744): a user Stop ends
+   * the queue along with the running turn. Rows are kept, not deleted, so the
+   * user can see what was dropped. Returns the stopped rows, oldest first.
+   */
+  stopAllPendingForSession(sessionId: string): Promise<QueuedPrompt[]>;
 
   /**
    * Atomically claim a pending prompt for execution.
@@ -210,7 +230,7 @@ function rowToQueuedPrompt(row: any): QueuedPrompt {
     id: row.id,
     sessionId: row.session_id,
     prompt: row.prompt,
-    status: row.status,
+    status: row.status === 'failed' && row.error_message === QUEUED_PROMPT_STOPPED_MESSAGE ? 'stopped' : row.status,
     attachments,
     documentContext,
     createdAt: toMillis(row.created_at)!,
@@ -225,7 +245,8 @@ const CLEANUP_BATCH_ROWS = 1000;
 
 export function createPGLiteQueuedPromptsStore(
   db: PGliteLike,
-  ensureDbReady?: EnsureReadyFn
+  ensureDbReady?: EnsureReadyFn,
+  automaticChildReporting: () => boolean = () => true,
 ): QueuedPromptsStore {
   const ensureReady = async () => {
     if (ensureDbReady) {
@@ -290,7 +311,7 @@ export function createPGLiteQueuedPromptsStore(
 
       let query = `SELECT * FROM queued_prompts WHERE session_id = $1`;
       if (!includeCompleted) {
-        query += ` AND status NOT IN ('completed', 'failed')`;
+        query += ` AND status NOT IN ('completed', 'failed')${automaticChildUpdateFilter(automaticChildReporting())}`;
       }
       query += ` ORDER BY created_at ASC, id ASC`;
 
@@ -303,7 +324,7 @@ export function createPGLiteQueuedPromptsStore(
 
       const { rows } = await db.query<any>(
         `SELECT * FROM queued_prompts
-         WHERE session_id = $1 AND status = 'pending'
+         WHERE session_id = $1 AND status = 'pending'${automaticChildUpdateFilter(automaticChildReporting())}
          ORDER BY created_at ASC, id ASC`,
         [sessionId]
       );
@@ -315,7 +336,7 @@ export function createPGLiteQueuedPromptsStore(
       await ensureReady();
 
       const { rows } = await db.query<{ session_id: string }>(
-        `SELECT DISTINCT session_id FROM queued_prompts WHERE status = 'pending'`
+        `SELECT DISTINCT session_id FROM queued_prompts WHERE status = 'pending'${automaticChildUpdateFilter(automaticChildReporting())}`
       );
 
       return rows.map((row) => row.session_id);
@@ -341,6 +362,22 @@ export function createPGLiteQueuedPromptsStore(
       return rows.length;
     },
 
+    async stopAllPendingForSession(sessionId: string): Promise<QueuedPrompt[]> {
+      await ensureReady();
+
+      const { rows } = await db.query<any>(
+        `UPDATE queued_prompts
+         SET status = 'failed', completed_at = CURRENT_TIMESTAMP, error_message = $2
+         WHERE session_id = $1 AND status = 'pending'
+         RETURNING *`,
+        [sessionId, QUEUED_PROMPT_STOPPED_MESSAGE]
+      );
+
+      return rows
+        .map(rowToQueuedPrompt)
+        .sort((a, b) => a.createdAt - b.createdAt);
+    },
+
     async claim(id: string): Promise<QueuedPrompt | null> {
       await ensureReady();
 
@@ -349,7 +386,7 @@ export function createPGLiteQueuedPromptsStore(
       const { rows } = await db.query<any>(
         `UPDATE queued_prompts
          SET status = 'executing', claimed_at = CURRENT_TIMESTAMP
-         WHERE id = $1 AND status = 'pending'
+         WHERE id = $1 AND status = 'pending'${automaticChildUpdateFilter(automaticChildReporting())}
          RETURNING *`,
         [id]
       );

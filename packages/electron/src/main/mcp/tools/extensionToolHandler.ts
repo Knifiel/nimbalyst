@@ -2,6 +2,12 @@ import { BrowserWindow } from "electron";
 import { McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { findWindowIdForWorkspacePath, getAvailableExtensionTools, documentStateBySession } from "../mcpWorkspaceResolver";
 import { requestFromRenderer } from "../rendererRequest";
+import {
+  forgetBrowserAlias,
+  handleAgentBrowserOpenSession,
+  isBrowserExtensionTool,
+  scopeAgentBrowserToolCall,
+} from "./agentBrowserTabs";
 
 type McpToolResult = {
   content: Array<{ type: string; text: string }>;
@@ -75,8 +81,39 @@ export async function handleExtensionTool(
     };
   }
 
+  // Open agent browser sessions as real browser tabs in the workspace window
+  // (issue #1728) unless the caller explicitly asked for headless without
+  // foreground, and resolve self-chosen sessionId aliases for all browser.* tools.
+  let toolArgs = args || {};
+  const isBrowserTool = isBrowserExtensionTool(extensionTool);
+  const rawBrowserSessionId =
+    isBrowserTool && typeof toolArgs.sessionId === "string"
+      ? toolArgs.sessionId
+      : undefined;
+  if (isBrowserTool && extensionTool.name === "browser.open_session") {
+    const handled = await handleAgentBrowserOpenSession({
+      args: toolArgs,
+      agentSessionId: sessionId,
+      workspacePath,
+      targetWindow,
+    });
+    if (handled) return handled;
+  }
+  if (isBrowserTool) {
+    // An agent can only reach browser sessions of its own project (#1728).
+    const scoped = await scopeAgentBrowserToolCall({
+      toolName: extensionTool.name,
+      args: toolArgs,
+      agentSessionId: sessionId,
+      workspacePath,
+      activeFilePath: currentDocState?.filePath,
+    });
+    if ("result" in scoped) return scoped.result;
+    toolArgs = scoped.args;
+  }
+
   // Prefer filePath from tool args (agent targeting a specific file) over session state
-  const activeFilePath = args?.filePath || currentDocState?.filePath;
+  const activeFilePath = toolArgs?.filePath || currentDocState?.filePath;
   const TOOL_TIMEOUT_MS = 30000;
 
   // Send IPC to renderer to execute the tool.
@@ -87,7 +124,7 @@ export async function handleExtensionTool(
     "mcp:executeExtensionTool",
     {
       toolName: extensionTool.name,
-      args: args || {},
+      args: toolArgs,
       context: {
         workspacePath,
         activeFilePath,
@@ -127,6 +164,10 @@ export async function handleExtensionTool(
   const hasExplicitSuccess = typeof result?.success === "boolean";
   const hasError = !!result?.error;
   const success = hasExplicitSuccess ? result.success : !hasError;
+
+  if (success && extensionTool.name === "browser.close_session" && rawBrowserSessionId) {
+    forgetBrowserAlias(sessionId, rawBrowserSessionId);
+  }
 
   // Extract enhanced error details if available
   const extensionId = result?.extensionId;

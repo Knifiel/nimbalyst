@@ -23,7 +23,7 @@ const { registered, handlers, pushChange, getProvider } = vi.hoisted(() => ({
 }));
 vi.mock('electron', async () => ({
   app: (await import('../../../../../test-stubs/privateUserData')).testApp,
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => [], fromWebContents: () => ({}) },
   ipcMain: { on: vi.fn(), handle: vi.fn() },
 }));
 
@@ -48,14 +48,13 @@ vi.mock('../../../utils/ipcRegistry', () => ({
 // and WindowManager's own module-load singletons).
 vi.mock('@nimbalyst/runtime/ai/server', () => ({
   AIProvider: class {},
-  GeminiAntigravityProvider: class {},
-  OpenAICodexProvider: class {},
+  OpenAICodexProvider: { normalizeModelSelection: (id: string) => id },
   ModelRegistry: {},
   ProviderFactory: { getProvider },
   SessionManager: class {},
   isAskUserQuestionProvider: () => false,
 }));
-vi.mock('../../../utils/logger', () => ({ logger: { main: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } }));
+vi.mock('../../../utils/logger', () => ({ logger: { main: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, ai: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } }));
 vi.mock('../../../utils/privateSettingsStore', () => ({ default: class {
   store: Record<string, unknown>;
   constructor(options: { defaults?: Record<string, unknown> } = {}) { this.store = options.defaults ?? {}; }
@@ -64,7 +63,7 @@ vi.mock('../../../utils/privateSettingsStore', () => ({ default: class {
   onDidChange() { return () => {}; }
   onDidAnyChange() { return () => {}; }
 } }));
-vi.mock('../../../window/WindowManager', () => ({ getWindowId: () => undefined, findWindowByWorkspace: vi.fn() }));
+vi.mock('../../../window/WindowManager', () => ({ getWindowId: () => 1, findWindowByWorkspace: vi.fn() }));
 vi.mock('../../TerminalSessionManager', () => ({ getTerminalSessionManager: () => undefined }));
 vi.mock('../../../mcp/tools/backendToolHandler', () => ({ handleBackendTool: () => undefined }));
 vi.mock('../../SyncManager', () => ({ getSyncProvider: () => ({ pushChange }) }));
@@ -82,6 +81,8 @@ import { registerSettingsHandlers } from '../ipc/registerSettingsHandlers';
 import { registerModelHandlers } from '../ipc/registerModelHandlers';
 import { registerProjectSettingsHandlers } from '../ipc/registerProjectSettingsHandlers';
 import { registerExtensionChatHandlers } from '../ipc/registerExtensionChatHandlers';
+import { ModelRegistry } from '@nimbalyst/runtime/ai/server/ModelRegistry';
+import { windowStates } from '../../../window/windowState';
 import type { AIServiceContext } from '../ipc/AIServiceContext';
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import * as stores from '../../RepositoryManager';
@@ -152,9 +153,17 @@ const EXPECTED_CHANNELS: Record<string, string[]> = {
   registerTurnControlHandlers: [
     'ai:cancelRequest',
     'ai:interruptCurrentTurn',
+    'ai:steerCurrentTurn',
     'ai:compactSession',
   ],
   registerSettingsHandlers: [
+    'agent-readiness:get',
+    'agent-readiness:refresh',
+    'agent-readiness:claude-sign-in-start',
+    'agent-readiness:claude-sign-in-submit-code',
+    'agent-readiness:claude-sign-in-cancel',
+    'agent-readiness:claude-sign-in-get',
+    'agent-readiness:sign-in-event',
     'ai:getHeadlessAgentAvailability',
     'ai:getSettings',
     'ai:saveSettings',
@@ -204,6 +213,32 @@ describe('AIService IPC registrars', () => {
     registered.length = 0;
   });
 
+  it('starts each extension prompt with the concrete model from that run, including when only the model is set', async () => {
+    const createSession = vi.fn(async () => ({ id: 's1' }));
+    const catalog = vi.spyOn(ModelRegistry, 'getModelsForProvider')
+      .mockResolvedValueOnce([{ id: 'openai-codex:gpt-6-sol', provider: 'openai-codex', name: 'Sol' }])
+      .mockResolvedValueOnce([{ id: 'openai-codex:gpt-6.2-sol', provider: 'openai-codex', name: 'Sol' }]);
+    windowStates.set(1, { workspacePath: '/ws' } as never);
+    try {
+      registerExtensionChatHandlers({
+        sessionManager: { createSession }, isProviderEnabledForWorkspace: () => true,
+        getNormalizedProviderSettings: () => ({}), getApiKeyForProvider: vi.fn(),
+        getProviderSetting: vi.fn(), sendMessageHandler: vi.fn(),
+      } as unknown as AIServiceContext);
+      const send = handlers.get('extensions:ai-send-prompt')!;
+      const options = { prompt: 'Check.', workspacePath: '/ws', model: 'openai-codex:gpt-sol' };
+      for (const version of ['6', '6.2']) {
+        await send({ sender: { isDestroyed: () => false, send: vi.fn() } }, options);
+        expect(createSession).toHaveBeenLastCalledWith('openai-codex', undefined, '/ws',
+          expect.objectContaining({ model: `gpt-${version}-sol` }), `openai-codex:gpt-${version}-sol`, 'session');
+      }
+      expect(options.model).toBe('openai-codex:gpt-sol');
+    } finally {
+      windowStates.delete(1);
+      catalog.mockRestore();
+    }
+  });
+
   for (const [name, register] of Object.entries(REGISTRARS)) {
     it(`${name} registers exactly its documented channels`, () => {
       register(stubContext);
@@ -211,12 +246,55 @@ describe('AIService IPC registrars', () => {
     });
   }
 
-  it('registers all 63 channels across the modules, with no duplicates', () => {
+  it('registers all 71 channels across the modules, with no duplicates', () => {
     for (const register of Object.values(REGISTRARS)) {
       register(stubContext);
     }
-    expect(registered).toHaveLength(63);
-    expect(new Set(registered).size).toBe(63);
+    expect(registered).toHaveLength(71);
+    expect(new Set(registered).size).toBe(71);
+  });
+});
+
+// #1978: steering hands a message to the running turn. `delivered: false`
+// means nothing was sent and the renderer queues the message instead.
+describe('ai:steerCurrentTurn', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    registerTurnControlHandlers(stubContext);
+  });
+
+  const steer = (message = 'also check the tests') => handlers.get('ai:steerCurrentTurn')!({}, 's1', message);
+
+  it('delivers through a provider that declares mid-turn input', async () => {
+    const steerCurrentTurn = vi.fn(async () => ({ delivered: true }));
+    getProvider.mockReturnValue({ getAgentCapabilities: () => ({ midTurnInput: true }), steerCurrentTurn });
+
+    await expect(steer()).resolves.toEqual({ delivered: true });
+    expect(steerCurrentTurn).toHaveBeenCalledWith('s1', 'also check the tests');
+  });
+
+  it('never calls a provider without mid-turn input', async () => {
+    const steerCurrentTurn = vi.fn(async () => ({ delivered: true }));
+    getProvider.mockReturnValue({ getAgentCapabilities: () => ({ midTurnInput: false }), steerCurrentTurn });
+
+    await expect(steer()).resolves.toEqual({ delivered: false });
+    expect(steerCurrentTurn).not.toHaveBeenCalled();
+  });
+
+  it('reports not delivered for an empty message, no live provider, or a failed write', async () => {
+    const steerCurrentTurn = vi.fn(async () => ({ delivered: true }));
+    getProvider.mockReturnValue({ getAgentCapabilities: () => ({ midTurnInput: true }), steerCurrentTurn });
+    await expect(steer('   ')).resolves.toEqual({ delivered: false });
+    expect(steerCurrentTurn).not.toHaveBeenCalled();
+
+    getProvider.mockReturnValue(null);
+    await expect(steer()).resolves.toEqual({ delivered: false });
+
+    getProvider.mockReturnValue({
+      getAgentCapabilities: () => ({ midTurnInput: true }),
+      steerCurrentTurn: vi.fn(async () => { throw new Error('transport closed'); }),
+    });
+    await expect(steer()).resolves.toEqual({ delivered: false });
   });
 });
 

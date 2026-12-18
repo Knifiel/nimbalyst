@@ -42,11 +42,20 @@ import {
 } from '../../utils/collabDocumentOpener';
 import { getPersistedCollabDocMetadata } from '../../utils/collabOpenDocsPersistence';
 import { store, editorDirtyAtom, editorHasUnacceptedChangesAtom, makeEditorKey } from '@nimbalyst/runtime/store';
+import { runSheetCoordinatorIdFromPath } from '../../../shared/runSheet';
+import { DocumentModelRegistry } from '../../services/document-model/DocumentModelRegistry';
+import { registerWindowEditorOwner, trackWindowSave } from '../../utils/windowEditedState';
 import { clearMockupAnnotationsForFile, getMockupFilePath } from '../UnifiedAI/MockupAnnotationIndicator';
 import { resolveDesktopCollabScope } from '../../store/atoms/collabDocuments';
 import { usePageScrollMemory } from './pageScroll';
 
 interface TabContentProps {
+  /** The owning surface may need to keep this attachment mounted during a save. */
+  onDirtyChange?: (dirty: boolean) => void;
+  /** A confirmed discard at the owning surface must not trigger a last save. */
+  discarded?: React.RefObject<boolean>;
+  /** A secondary editor only owns the menu Save command while focused. */
+  saveOnlyWhenFocused?: boolean;
   textReplacements?: TextReplacement[];
 
   // Callbacks to parent
@@ -92,6 +101,7 @@ interface TabEditorInstance {
 }
 
 const TabContentComponent: React.FC<TabContentProps> = ({
+  onDirtyChange, discarded, saveOnlyWhenFocused,
   textReplacements,
   onManualSaveReady,
   onGetContentReady,
@@ -257,6 +267,12 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     try {
       const result = await window.electronAPI.readFileContent(filePath, { skipVideoContent: true });
       if (result && typeof result === 'object' && 'content' in result) {
+        // A deleted sheet closes Progress. Its replacement starts with a new
+        // model, so the old model cannot signal the fresh read to main.
+        if (result.success && typeof result.content === 'string' && runSheetCoordinatorIdFromPath(filePath)
+          && !DocumentModelRegistry.get(filePath)?.getAttachCount()) {
+          window.electronAPI.send('editor:released-deleted-path', filePath);
+        }
         return result.content || '';
       }
       return '';
@@ -276,6 +292,10 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     style.textContent = `
       @keyframes tab-spinner-spin {
         to { transform: rotate(360deg); }
+      }
+      /* A class rule, not inline, so index.css can pause it in a background window (#2191). */
+      .tab-loading-spinner {
+        animation: tab-spinner-spin 0.8s steps(8) infinite;
       }
     `;
     document.head.appendChild(style);
@@ -305,7 +325,6 @@ const TabContentComponent: React.FC<TabContentProps> = ({
       border: 2px solid var(--text-color-muted, #666);
       border-top-color: transparent;
       border-radius: 50%;
-      animation: tab-spinner-spin 0.8s linear infinite;
     `;
     placeholder.appendChild(spinner);
 
@@ -525,12 +544,16 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     // With Jotai, only TabDirtyIndicator subscribes to dirty state.
     const handleDirtyChange = (isDirty: boolean) => {
       const editorKey = makeEditorKey(tab.filePath);
-      store.set(editorDirtyAtom(editorKey), isDirty);
+      // A clean sibling can receive a disk refresh while another view is
+      // typing. The close prompt and phone sync both need the path-wide state.
+      onDirtyChange?.(isDirty);
+      const dirty = isDirty || !!DocumentModelRegistry.get(tab.filePath)?.isDirty();
+      store.set(editorDirtyAtom(editorKey), dirty);
       // Also notify the legacy subscription system (for backwards compat with save-on-close)
       notifyDirtyStateChange(tab.id, isDirty);
       // Let the main process know so personal docs sync won't overwrite an
       // editor's unsaved buffer with a remote copy (NIM-853, Layer 4).
-      window.electronAPI?.send?.('editor:dirty-changed', { filePath: tab.filePath, isDirty });
+      window.electronAPI?.send?.('editor:dirty-changed', { filePath: tab.filePath, isDirty: dirty });
     };
 
     // Always pass isActive={true} since visibility is controlled by the wrapper element's display style
@@ -631,7 +654,7 @@ const TabContentComponent: React.FC<TabContentProps> = ({
       .some((other) => other.id !== tabId && other.filePath === instance.tabData.filePath);
 
     // Clean up Jotai atoms for this tab
-    if (!pathStillShown) {
+    if (!pathStillShown && (DocumentModelRegistry.get(instance.tabData.filePath)?.getAttachCount() ?? 0) < 2) {
       editorDirtyAtom.remove(editorKey);
       editorHasUnacceptedChangesAtom.remove(editorKey);
     }
@@ -815,7 +838,12 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     if (!currentActiveTabId) return;
 
     const instance = tabInstancesRef.current.get(currentActiveTabId);
-    const editorContainer = instance?.element?.querySelector('.multi-editor-instance');
+    // Several active tabs can be mounted, even for the same file. Route
+    // the native menu command to the focused instance, never a hidden one.
+    if (!instance?.element.getClientRects().length) return;
+    const focused = document.activeElement?.closest('.multi-editor-instance');
+    if (focused ? !instance.element.contains(focused) : saveOnlyWhenFocused) return;
+    const editorContainer = instance.element.querySelector('.multi-editor-instance');
     if (editorContainer) {
       editorContainer.dispatchEvent(new CustomEvent('nimbalyst-save', { bubbles: false }));
       return;
@@ -825,7 +853,7 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     if (saveFn) {
       void saveFn();
     }
-  }, [fileSaveVersion]);
+  }, [fileSaveVersion, saveOnlyWhenFocused]);
 
   // Create saveTabById function and expose to parent
   const saveTabById = useCallback(async (tabId: string): Promise<void> => {
@@ -842,6 +870,16 @@ const TabContentComponent: React.FC<TabContentProps> = ({
     }
   }, [onSaveTabByIdReady, saveTabById]);
 
+  // Every mounted editor set (Files, each Agent workstream, Pages) answers
+  // for its own tabs when the window asks about unsaved changes on close.
+  useEffect(() => registerWindowEditorOwner({
+    listTabs: () => Array.from(tabInstancesRef.current, ([id, instance]) => ({
+      id,
+      filePath: instance.tabData.filePath,
+    })),
+    saveTab: saveTabById,
+  }), [saveTabById]);
+
   // Cleanup on unmount -- save dirty editors before destroying them
   useEffect(() => {
     return () => {
@@ -849,12 +887,14 @@ const TabContentComponent: React.FC<TabContentProps> = ({
       tabInstancesRef.current.forEach((instance, tabId) => {
         const editorKey = makeEditorKey(instance.tabData.filePath);
         const isDirty = store.get(editorDirtyAtom(editorKey));
-        if (isDirty) {
+        if (isDirty && !discarded?.current) {
           const saveFn = saveFunctionsRef.current.get(tabId);
           if (saveFn) {
-            saveFn().catch((err) => {
+            // Tracked so a window close already in progress waits for it.
+            trackWindowSave(instance.tabData.filePath, saveFn().catch((err) => {
               console.error('[TabContent] Failed to save before unmount:', instance.tabData.filePath, err);
-            });
+              throw err;
+            }));
           }
         }
       });
@@ -863,7 +903,15 @@ const TabContentComponent: React.FC<TabContentProps> = ({
       tabInstancesRef.current.forEach((instance) => {
         instance.element.remove();
         const root = instance.root;
-        queueMicrotask(() => root.unmount());
+        const abandon = discarded?.current;
+        queueMicrotask(() => {
+          root.unmount();
+          if (!abandon) return;
+          const filePath = instance.tabData.filePath;
+          const dirty = DocumentModelRegistry.get(filePath)?.isDirty() ?? false;
+          store.set(editorDirtyAtom(makeEditorKey(filePath)), dirty);
+          window.electronAPI?.send?.('editor:dirty-changed', { filePath, isDirty: dirty });
+        });
       });
       tabInstancesRef.current.clear();
 
