@@ -148,7 +148,7 @@ import { setAgentModeSettingsAtom, showPromptAdditionsAtom, hasExternalEditorAto
 import { persistSessionMetadataUpdate, supportsEffortLevel, supportsThinkingToggle, parseEffortLevel, resolveThinkingMode, type EffortLevel, type ThinkingMode } from '../../utils/modelUtils';
 import { buildPlanImplementationPrompt, resolvePlanFilePath } from '../../utils/pathUtils';
 import { isGitRepoAtom } from '../../store/actions/sessionHistoryActions';
-import { resolveTranscriptClickPath } from '../../utils/resolveTranscriptClickPath';
+import { openTranscriptFile } from '../../utils/resolveTranscriptClickPath';
 import { openAgentEditedPage } from '../../utils/agentEditedPage';
 import { saveSessionArchived } from '../../utils/saveSessionArchived';
 import { autoCommitEnabledAtom, setAutoCommitEnabledAtom } from '../../store/atoms/autoCommitAtoms';
@@ -1565,8 +1565,13 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   }, [provider, sessionId, setIsProcessing, recordClaudeActivity]);
 
   const handleFileClick = useCallback((filePath: string, location?: TranscriptFileLocation) => {
-    const baseDir = sessionWorktreePath ?? workspacePath;
-    onFileClick?.(resolveTranscriptClickPath(filePath, baseDir), location);
+    openTranscriptFile(filePath, location, sessionWorktreePath ?? workspacePath, {
+      onFileClick,
+      openInWorkspace: (absolutePath) => {
+        window.electronAPI.invoke('workspace:open-file', { workspacePath, filePath: absolutePath })
+          .catch((error: unknown) => console.error('[SessionTranscript] Failed to open file:', absolutePath, error));
+      },
+    });
   }, [onFileClick, sessionWorktreePath, workspacePath]);
 
   const setRequestOpenSession = useSetAtom(requestOpenSessionAtom);
