@@ -55,7 +55,9 @@ END;`;
  *   mixed: split pair plus the legacy AU trigger (PGLite-converted installs)
  */
 export function installLegacyTriggers(db: SqliteDatabase, mode: 'split' | 'mixed'): void {
-  db.exec('DELETE FROM _migrations WHERE version >= 57');
+  // Fork migrations (1001 on) stay recorded: a pre-#2110 fork database has
+  // them, and an ALTER TABLE among them cannot run twice.
+  db.exec('DELETE FROM _migrations WHERE version >= 57 AND version < 1001');
   for (const name of ['ai_agent_messages_au', 'ai_agent_messages_au_delete', 'ai_agent_messages_au_insert']) {
     db.exec(`DROP TRIGGER IF EXISTS ${name}`);
   }
