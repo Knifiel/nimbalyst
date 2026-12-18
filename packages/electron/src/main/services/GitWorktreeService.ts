@@ -1077,7 +1077,6 @@ export class GitWorktreeService {
         worktreePath,
         expectedBranch,
       });
-      await this.retirePendingReviews(worktreePath);
       return;
     }
 
@@ -1098,6 +1097,7 @@ export class GitWorktreeService {
     // permission), and the folder it leaves would then be refused on the
     // next attempt. Deleted first, a partial failure keeps the registration,
     // so the next attempt finds this repository's worktree again.
+    let removedDirectory = false;
     if (existsOnDisk) {
       // The directory itself, not a symlink to it, which step 1 read through
       let target = worktreePath;
@@ -1113,6 +1113,7 @@ export class GitWorktreeService {
         // node_modules does, and the repository lock would be held for good.
         // removeDirectoryTree uses `original-fs` there.
         await removeDirectoryTree(target);
+        removedDirectory = true;
       } catch (fsError) {
         logger.error('Failed to delete the worktree directory', { fsError, worktreePath });
       }
@@ -1128,7 +1129,12 @@ export class GitWorktreeService {
     logger.info('Worktree directory confirmed deleted', { worktreePath });
 
     // Step 3b: Retire pending AI reviews for files that lived in this worktree.
-    await this.retirePendingReviews(worktreePath);
+    // Only a successful removal authorizes history maintenance: existsSync
+    // alone also returns false for inaccessible directories. A directory that
+    // was already gone is retired once step 4 unregisters it.
+    if (removedDirectory) {
+      await this.retirePendingReviews(worktreePath);
+    }
 
     // Step 4: Unregister this worktree. With its directory gone,
     // `worktree remove --force` drops just its entry, under the path git
@@ -1145,11 +1151,16 @@ export class GitWorktreeService {
       logger.error(errorMsg, { worktreePath, registeredPath });
       throw new Error(errorMsg);
     }
+    let unregistered = false;
     try {
       await git.raw(['worktree', 'remove', registeredPath, '--force']);
+      unregistered = true;
       logger.info('Unregistered the worktree', { registeredPath });
     } catch (unregisterError) {
       logger.warn('Failed to unregister the worktree', { unregisterError, registeredPath });
+    }
+    if (unregistered && !existsOnDisk) {
+      await this.retirePendingReviews(worktreePath);
     }
 
     // Step 5: Verify the worktree is no longer in git's list
@@ -1197,8 +1208,7 @@ export class GitWorktreeService {
    * Retire pending AI reviews for files that lived in a removed worktree.
    * Their paths can never resolve again, so the tags would sit pending
    * forever, inflating the pending counts (#1403). This marks them reviewed;
-   * the rows and their baselines stay in document_history. The history
-   * manager retires them only while the directory is confirmed gone.
+   * the rows and their baselines stay in document_history.
    */
   private async retirePendingReviews(worktreePath: string): Promise<void> {
     try {
