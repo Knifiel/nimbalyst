@@ -52,6 +52,9 @@ vi.mock('../../utils/store', () => ({
   setWorkspaceTrusted: vi.fn(),
 }));
 vi.mock('../../utils/timestampUtils', () => ({ toMillis: (v: unknown) => v }));
+// MetaAgentService reads the model catalog only for list_models and spawn-by-name;
+// loaded for real it pulls in every provider behind the mocked `ai/server/types`.
+vi.mock('../ai/agentModelCatalog', () => ({ listModelsForAgent: vi.fn(), loadAgentModelCatalog: vi.fn() }));
 vi.mock('../WorktreeStore', () => ({
   createWorktreeStore: () => ({ get: async () => null, getAllNames: async () => [] }),
 }));
