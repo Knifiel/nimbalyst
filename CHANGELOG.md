@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 <!-- Changes to existing functionality go here -->
 - New Agent sessions start with the right pane open or closed as you last chose
-- A worktree of a repository cloned inside the project uses the project's agent trust instead of asking again; the clone opened on its own still asks
+- A worktree of a repository cloned inside the project uses the project's agent trust instead of asking again; the clone opened on its own does not take the project's trust
 
 ### Fixed
 <!-- Bug fixes go here -->
