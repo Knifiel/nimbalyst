@@ -26,6 +26,8 @@ import type { ExitPlanModeDeferral } from '@nimbalyst/runtime/ai/exitPlanModeDef
 import { agentCapabilitiesForProviderType } from '@nimbalyst/runtime/ai/server/agentCapabilities';
 import type { ToolCallDiffLoadResult } from '@nimbalyst/runtime/ai/server/transcript';
 import { AgentTranscriptPanel } from '@nimbalyst/runtime/ui/AgentTranscript/components/AgentTranscriptPanel';
+import { McpAppToolCardContext } from '@nimbalyst/runtime/ui/AgentTranscript/contributions/McpAppToolCardContext';
+import { McpAppCard } from '../McpApps/McpAppCard';
 import type { TranscriptFileLocation } from '@nimbalyst/runtime/ui/AgentTranscript/components/MarkdownRenderer';
 import { ClaudeCliTerminalStrip } from './ClaudeCliTerminalStrip';
 import { ClaudeCliNotInstalledNotice } from './ClaudeCliNotInstalledNotice';
@@ -68,7 +70,7 @@ import { type SerializableDocumentContext } from '../../hooks/useDocumentContext
 import { serializeEditorContextItemsForIpc } from './editorContextSerialization';
 import { isClaudeCliTerminalSession } from './claudeCliInputRouting';
 import { expandSessionMentions } from './sessionMentions';
-import { BUSY_SEND_PLACEHOLDERS, resolveBusySendAction, submitWhileBusy } from './busySendRouting';
+import { BUSY_SEND_PLACEHOLDERS, resolveBusySendAction, steerDelivery, submitWhileBusy } from './busySendRouting';
 import { diffTreeGroupByDirectoryAtom, setDiffTreeGroupByDirectoryAtom } from '../../store/atoms/projectState';
 import { openSettingsCommandAtom } from '../../store/atoms/settingsNavigation';
 import {
@@ -118,9 +120,9 @@ import {
   clearSessionError,
   loadInitialQueuedPrompts,
 } from '../../store';
-import { streamCompletionSignalAtom, sessionStoppedPromptsAtom } from '../../store/atoms/sessionTranscript';
+import { streamCompletionSignalAtom, sessionStoppedPromptsAtom, sessionUnconfirmedSteersAtom } from '../../store/atoms/sessionTranscript';
 import { sessionBackgroundTasksAtom } from '../../store/atoms/sessionBackgroundTasks';
-import { sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, nextOptimisticId } from '../../store/atoms/sessions';
+import { sessionPromptAdditionsAtom, sessionLastSubmitAtAtom, sessionDraftLocalModifiedAtAtom, sessionHostTurnIdAtom, nextOptimisticId } from '../../store/atoms/sessions';
 import { sessionApiRetryAtom } from '../../store/atoms/apiRetry';
 import { sessionViewRetention } from '../../store/sessionViewRetention';
 import { clearAIInputHistoryAtom } from '../../store/atoms/aiInputUndo';
@@ -155,9 +157,13 @@ import { autoCommitEnabledAtom, setAutoCommitEnabledAtom } from '../../store/ato
 import { settingAtom } from '../../store/atoms/settingAtomFamily';
 import { diffPeekSizeAtom, setDiffPeekSizeAtom } from '../../store/atoms/diffPeekSizeAtoms';
 import { registerSessionWorkspace, loadInitialSessionFileState } from '../../store/listeners/fileStateListeners';
+import { openProjectsAtom } from '../../store/atoms/openProjects';
 import { sessionFileEditsAtom } from '../../store/atoms/sessionFiles';
 import { SESSION_PHASE_COLUMNS, setSessionPhaseAtom, type SessionPhase } from '../../store/atoms/sessionKanban';
 import { mergeRestoredPromptIntoDraft } from '../../../shared/restoredDraft';
+
+const activeMcpApps = { Card: McpAppCard, enabled: true };
+const archivedMcpApps = { Card: McpAppCard, enabled: false };
 
 /**
  * Detect a metadata value that's the artifact of `{...stringValue, ...}` -
@@ -440,6 +446,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   // #1978: what Enter does while a turn runs. Defaults to queue.
   const busySendBehavior = useAtomValue(settingAtom('ai.busySendBehavior'));
   const providerTakesMidTurnInput = agentCapabilitiesForProviderType(provider).midTurnInput;
+  const steerIsTurnBound = agentCapabilitiesForProviderType(provider).midTurnInputTurnBound === true;
   const tokenUsage = useAtomValue(sessionTokenUsageAtom(sessionId));
   const isDataLoading = useAtomValue(sessionLoadingAtom(sessionId));
   const loadError = useAtomValue(sessionLoadErrorAtom(sessionId));
@@ -449,6 +456,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   const [currentModel, setCurrentModel] = useAtom(sessionModelAtom(sessionId));
   const [isArchived, setIsArchived] = useAtom(sessionArchivedAtom(sessionId));
   const [isProcessing, setIsProcessing] = useAtom(sessionProcessingAtom(sessionId));
+  const openProjects = useAtomValue(openProjectsAtom);
+  const ownsExtensionToolTurn = openProjects.some(project => project.path === workspacePath);
   const hasPendingInteractivePrompt = useAtomValue(sessionHasPendingInteractivePromptAtom(sessionId));
   const backgroundTasks = useAtomValue(sessionBackgroundTasksAtom(sessionId));
   const worktreeId = useAtomValue(sessionWorktreeIdAtom(sessionId));
@@ -650,6 +659,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
   const [queuedPrompts, setQueuedPrompts] = useAtom(sessionQueuedPromptsAtom(sessionId));
   // Prompts a Stop took out of the queue (#1744); listed, never run.
   const [stoppedPrompts, setStoppedPrompts] = useAtom(sessionStoppedPromptsAtom(sessionId));
+  const [unconfirmedSteers, setUnconfirmedSteers] = useAtom(sessionUnconfirmedSteersAtom(sessionId));
 
   // ============================================================
   // DB-derived pending prompts (durable across session switches/restarts)
@@ -1092,7 +1102,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     setDraftAttachments(prev => prev.filter(a => a.id !== attachmentId));
   }, [setDraftAttachments]);
 
-  const handleQueue = useCallback(async (message: string): Promise<boolean> => {
+  const handleQueue = useCallback(async (message: string, steerDraft?: string): Promise<boolean> => {
     if (!message.trim() || isQueueing) return false;
     setIsQueueing(true);
 
@@ -1103,7 +1113,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
 
       // Read attachments imperatively — we don't subscribe to keep typing
       // from re-rendering the entire transcript.
-      const currentAttachments = store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [];
+      // A steer awaiting its acknowledgement had no attachments. Any added
+      // since then belong to the next draft, even if this one was refused.
+      const currentAttachments = steerDraft === undefined ? store.get(sessionDraftAttachmentsAtom(sessionId)) ?? [] : [];
 
       // Keep each submission's authorship/context and stable queue position.
       // Delete-and-recreate merging can race a claim or absorb an agent report.
@@ -1122,8 +1134,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       }]);
 
       setLastSubmitAt(Date.now());
+      if (steerDraft !== undefined && store.get(sessionDraftInputAtom(sessionId)) !== steerDraft) return true;
       setDraftInput('');
-      setDraftAttachments([]);
+      if (steerDraft === undefined) setDraftAttachments([]);
       clearAIInputHistory(sessionId);
       return true;
     } catch (error) {
@@ -1182,6 +1195,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     // Read draft state imperatively — we deliberately don't subscribe to
     // these atoms in SessionTranscript (see SessionAIInput).
     let currentDraftInput = store.get(sessionDraftInputAtom(sessionId)) ?? '';
+    // Capture with the draft, before any await. Looking up the current turn
+    // at IPC entry could redirect a correction to the next queued prompt.
+    const steerTarget = steerIsTurnBound ? [store.get(sessionHostTurnIdAtom(sessionId))] : [];
 
     // The send wall: this event is the denominator, so it fires before every
     // guard below, including the CLI branch that returns without ever reaching
@@ -1293,7 +1309,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     if (isLoading) {
       const busyMessage = currentDraftInput.trim();
       // #1978: queue (default), interrupt and send, or steer into the running
-      // turn. Steering falls back to the queue whenever it cannot deliver.
+      // turn. Only a definite refusal is safe to queue for Codex.
       const action = resolveBusySendAction(busySendBehavior, {
         midTurnInput: providerTakesMidTurnInput,
         hasAttachments: (store.get(sessionDraftAttachmentsAtom(sessionId)) ?? []).length > 0,
@@ -1304,17 +1320,23 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         steer: async () => {
           const steerMessage = expandSessionMentions(busyMessage, store.get(sessionRegistryAtom));
           const result = await window.electronAPI
-            .invoke('ai:steerCurrentTurn', sessionId, steerMessage)
+            .invoke('ai:steerCurrentTurn', sessionId, steerMessage, ...steerTarget)
             .catch((error: unknown) => {
               console.error('[SessionTranscript] Failed to steer the running turn:', error);
               return null;
-            }) as { delivered: boolean } | null;
-          return result?.delivered === true;
+            });
+          return steerDelivery(result, steerIsTurnBound);
         },
-        queue: () => handleQueue(busyMessage),
+        queue: () => handleQueue(busyMessage, action === 'steer' && steerIsTurnBound ? currentDraftInput : undefined),
         sendQueuedNow,
+        onUnconfirmed: () => {
+          // Leave the persisted draft alone. Keep the original selectable
+          // even when the user continued editing during the RPC.
+          setUnconfirmedSteers(prev => [...prev, busyMessage]);
+        },
         onSteered: () => {
           setLastSubmitAt(Date.now());
+          if (steerIsTurnBound && store.get(sessionDraftInputAtom(sessionId)) !== currentDraftInput) return;
           setDraftInput('');
           clearAIInputHistory(sessionId);
           resetHistory(sessionId);
@@ -1492,7 +1514,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       }
       setIsProcessing(false);
     }
-  }, [sessionId, sessionData, isLoading, getEffectiveDocumentContext, aiMode, workspacePath, setDraftInput, setDraftAttachments, setLastSubmitAt, resetHistory, updateSessionStore, handleQueue, setIsProcessing, messages, sessionHasMessages, startedCliSessionId, mode, onClearSession, onClearAgentSession, clearAIInputHistory, provider, recordClaudeActivity, busySendBehavior, providerTakesMidTurnInput, sendQueuedNow]);
+  }, [sessionId, sessionData, isLoading, getEffectiveDocumentContext, aiMode, workspacePath, setDraftInput, setDraftAttachments, setLastSubmitAt, resetHistory, updateSessionStore, handleQueue, setIsProcessing, messages, sessionHasMessages, startedCliSessionId, mode, onClearSession, onClearAgentSession, clearAIInputHistory, provider, recordClaudeActivity, busySendBehavior, providerTakesMidTurnInput, sendQueuedNow, setUnconfirmedSteers]);
 
   // Launch a sibling session from a `launch: new-session` action prompt.
   // Builds the originating-session mention prefix here (in the renderer) so the
@@ -2379,6 +2401,9 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       },
 
       // Common operations
+      ownsExtensionToolWindow: () => window.electronAPI.invoke(
+        'extensions:owns-tool-window', workspacePath, sessionWorktreePath ?? undefined,
+      ),
       openFile: async (filePath: string) => {
         if (onFileClick) {
           onFileClick(filePath);
@@ -2435,6 +2460,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       getAttachmentStagingGitignoreStatus: (...args) => liveHostRef.current!.getAttachmentStagingGitignoreStatus!(...args),
       retryAttachmentStaging: (...args) => liveHostRef.current!.retryAttachmentStaging!(...args),
       openAttachmentSettings: (...args) => liveHostRef.current!.openAttachmentSettings!(...args),
+      ownsExtensionToolWindow: () => liveHostRef.current!.ownsExtensionToolWindow!(),
       openFile: (...args) => liveHostRef.current!.openFile(...args),
       openPage: (...args) => liveHostRef.current!.openPage!(...args),
       revealCommandTerminal: (...args) => liveHostRef.current!.revealCommandTerminal!(...args),
@@ -2445,7 +2471,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
     return () => {
       unregisterInteractiveWidgetHost(sessionId, proxy);
     };
-  }, [sessionId, workspacePath, worktreeId]);
+  }, [sessionId, workspacePath, worktreeId, sessionWorktreePath]);
 
   // Feature flags
   const enableSlashCommands = supportsWorkspaceSlashCommands(provider);
@@ -2808,12 +2834,14 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
                 : 0,
           }}
         >
+          <McpAppToolCardContext.Provider value={isArchived ? archivedMcpApps : activeMcpApps}>
           <AgentTranscriptPanel
             ref={transcriptPanelRef}
             sessionId={sessionId}
             sessionData={sessionData}
             todos={todos}
             isProcessing={isLoading}
+            ownsExtensionToolTurn={ownsExtensionToolTurn}
             hasPendingInteractivePrompt={hasPendingInteractivePrompt}
             pendingQuestionPrompts={pendingPrompts}
             apiRetry={apiRetry}
@@ -2862,6 +2890,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
             phaseColumns={SESSION_PHASE_COLUMNS}
             onSetPhase={handleSetPhase}
           />
+          </McpAppToolCardContext.Provider>
         </div>
       )}
 
@@ -2999,6 +3028,15 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       )}
 
       {/* Queue display */}
+      {unconfirmedSteers.length > 0 && (
+        <div role="alert" className="unconfirmed-steers px-3 py-2 text-sm text-nim-primary bg-nim-secondary">
+          Codex may have received the following text. It was not queued. Check before resending.
+          <div className="select-text whitespace-pre-wrap break-words max-h-[20vh] overflow-y-auto">
+            {unconfirmedSteers.map((text, i) => <p key={i}>{text}</p>)}
+          </div>
+          <button type="button" className="text-nim-accent" onClick={() => setUnconfirmedSteers([])}>Dismiss</button>
+        </div>
+      )}
       <PromptQueueList
         queue={queuedPrompts}
         onCancel={handleCancelQueuedPrompt}
@@ -3075,7 +3113,10 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
         onOpenCodeRoleChange={provider === 'opencode' ? handleOpenCodeRoleChange : undefined}
         tokenUsage={tokenUsage}
         provider={provider}
-        onQueue={handleQueue}
+        onQueue={message => {
+          if (steerIsTurnBound && busySendBehavior === 'steer' && submittingRef.current) return;
+          void handleQueue(message);
+        }}
         queueCount={queuedPrompts.length}
         currentFilePath={currentFilePath}
         currentFileName={documentContext?.fileName}

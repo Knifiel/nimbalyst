@@ -54,7 +54,9 @@ export interface QueuedPrompt {
   id: string;
   prompt: string;
   timestamp: number;
-  documentContext?: any;
+  widgetSender?: { extensionId: string };
+  panelSender?: { extensionId: string };
+  mcpAppSender?: { serverName: string };
   attachments?: any[];
 }
 
@@ -71,6 +73,11 @@ export const sessionQueuedPromptsAtom = atomFamily((_sessionId: string) =>
  */
 export const sessionStoppedPromptsAtom = atomFamily((_sessionId: string) =>
   atom<QueuedPrompt[]>([])
+);
+
+/** Copies for manual recovery if the draft changed during a steer. Never drained. */
+export const sessionUnconfirmedSteersAtom = atomFamily((_sessionId: string) =>
+  atom<string[]>([])
 );
 
 /**

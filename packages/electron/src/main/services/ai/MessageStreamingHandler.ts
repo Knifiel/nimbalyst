@@ -1010,13 +1010,21 @@ export class MessageStreamingHandler {
     // because it contains entries for both the parent model AND subagent models (e.g., Haiku 200k),
     // and iteration order is not guaranteed, so we'd intermittently pick up a subagent's smaller window.
     let selectedModelContextWindow: number | undefined;
+    let codexServiceTier: DocumentContext['codexServiceTier'];
     const sessionModelId = session.model || session.providerConfig?.model;
     if (sessionModelId) {
       const models = await ModelRegistry.getModelsForProvider(
         session.provider as AIProviderType,
         effectiveWorkspacePath,
       );
-      selectedModelContextWindow = models.find(m => m.id === sessionModelId)?.contextWindow;
+      const selectedModel = models.find(m => m.id === sessionModelId);
+      selectedModelContextWindow = selectedModel?.contextWindow;
+      // The session preference can outlive a model switch or a catalog refresh.
+      const tier = session.metadata?.codexServiceTier;
+      if (session.provider === 'openai-codex' && selectedModel?.supportsCodexFast &&
+          (tier === 'priority' || tier === 'default')) {
+        codexServiceTier = tier;
+      }
     }
 
     // Re-register tool handler with the CURRENT document context from this message
@@ -1201,18 +1209,20 @@ export class MessageStreamingHandler {
     this.installListener(provider, 'askUserQuestion:cancelled', askUserQuestionListeners.onCancelled);
 
     // Listen for tool permission requests and forward to renderer
-    const onToolPermissionPending = async (data: { requestId: string; sessionId: string; workspacePath: string; request: any; timestamp: number }) => {
+    const onToolPermissionPending = async (data: { requestId: string; sessionId: string; workspacePath: string; request: any; timestamp: number; controlOnly?: boolean }) => {
       logger.main.info('[AIService] Tool permission requested:', data.requestId);
       safeSend(event, 'ai:toolPermission', data);
       openPrompt(data.sessionId, data.requestId, 'approval');
 
       // Update session status so all windows show the pending indicator
-      getSessionStateManager().updateActivity({
-        sessionId: data.sessionId,
-        status: 'waiting_for_input',
-      }).catch((err) => {
-        logger.main.error('[AIService] Failed to update session status to waiting_for_input:', err);
-      });
+      if (!data.controlOnly) {
+        getSessionStateManager().updateActivity({
+          sessionId: data.sessionId,
+          status: 'waiting_for_input',
+        }).catch((err) => {
+          logger.main.error('[AIService] Failed to update session status to waiting_for_input:', err);
+        });
+      }
 
       // Play permission request sound (don't block on async title lookup)
       const soundService = SoundNotificationService.getInstance();
@@ -1230,11 +1240,13 @@ export class MessageStreamingHandler {
     this.installListener(provider, 'toolPermission:pending', onToolPermissionPending);
 
     // Listen for tool permission resolved and forward to renderer
-    const onToolPermissionResolved = (data: { requestId: string; sessionId: string; response: any; timestamp: number }) => {
+    const onToolPermissionResolved = (data: { requestId: string; sessionId: string; response: any; timestamp: number; controlOnly?: boolean }) => {
       logger.main.info('[AIService] Tool permission resolved:', data.requestId);
       safeSend(event, 'ai:toolPermissionResolved', { ...data, workspacePath: effectiveWorkspacePath });
       resolvePrompt(data.sessionId, data.requestId);
-      if (hasOpenPrompts(data.sessionId)) return;
+      // A permission response for a control-only query must not create a
+      // streaming turn or keep queued prompts waiting for a completion event.
+      if (data.controlOnly || hasOpenPrompts(data.sessionId)) return;
 
       // Update session status back to running so all windows clear the pending indicator
       getSessionStateManager().updateActivity({
@@ -1589,6 +1601,7 @@ export class MessageStreamingHandler {
       const effectiveMode = documentContext?.mode ?? session.mode;
 
       const contextWithSession: DocumentContext = {
+        ...(codexServiceTier && { codexServiceTier }),
         agentToolScope: session.metadata?.toolScope === 'read' || session.metadata?.toolScope === 'write' ? session.metadata.toolScope : undefined,
         // Document fields from prepared context
         filePath: preparedContext.filePath,

@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { CLAUDE_MODELS, DEFAULT_MODELS } from '../../modelConstants';
 import { buildUserMessageAddition } from './documentContextUtils';
+import { decodeJsonStringPrefix, findJsonStringEnd } from './jsonStringFragment';
 
 const LOG_PREVIEW_LENGTH = 400;
 
@@ -496,33 +497,15 @@ export class ClaudeProvider extends BaseAIProvider {
 
               // Extract and stream content incrementally
               if (streamConfig) {
-                // Try to extract the content value from the accumulated buffer
-                // We're looking for the pattern: "content": "...actual content..."
-                // The content value starts after "content": " and ends before the next "
+                // The content value is the JSON string after "content": ; it
+                // ends at its first unescaped quote, which may not have arrived.
+                const contentStartMatch = toolInputBuffer.match(/"content"\s*:\s*"/);
 
-                // Find where content starts in the buffer
-                const contentStartMarker = '"content": "';
-                const contentStartIndex = toolInputBuffer.indexOf(contentStartMarker);
-
-                if (contentStartIndex !== -1) {
-                  // Calculate where the actual content starts
-                  const actualContentStart = contentStartIndex + contentStartMarker.length;
-
-                  // Find where content might end (look for ", " which would indicate next field)
-                  // But we need to be careful about escaped quotes
-                  let contentEndIndex = toolInputBuffer.length; // Default to end of buffer
-
-                  // Look for the end of the content field
-                  // This is tricky because we need to handle escaped quotes
-                  for (let i = actualContentStart; i < toolInputBuffer.length - 1; i++) {
-                    if (toolInputBuffer[i] === '"' && toolInputBuffer[i-1] !== '\\') {
-                      // Found an unescaped quote - this might be the end
-                      if (toolInputBuffer[i+1] === ',' || toolInputBuffer[i+1] === '}') {
-                        contentEndIndex = i;
-                        break;
-                      }
-                    }
-                  }
+                if (contentStartMatch && contentStartMatch.index !== undefined) {
+                  const actualContentStart = contentStartMatch.index + contentStartMatch[0].length;
+                  const closingQuote = findJsonStringEnd(toolInputBuffer, actualContentStart);
+                  const contentComplete = closingQuote !== -1;
+                  const contentEndIndex = contentComplete ? closingQuote : toolInputBuffer.length;
 
                   // Extract the content portion (might be incomplete)
                   const rawContent = toolInputBuffer.substring(actualContentStart, contentEndIndex);
@@ -531,13 +514,10 @@ export class ClaudeProvider extends BaseAIProvider {
                   if (rawContent.length > streamContentBuffer.length) {
                     const newRawContent = rawContent.substring(streamContentBuffer.length);
 
-                    // Unescape the new content
-                    const unescapedContent = newRawContent
-                      .replace(/\\n/g, '\n')
-                      .replace(/\\r/g, '\r')
-                      .replace(/\\t/g, '\t')
-                      .replace(/\\"/g, '"')
-                      .replace(/\\\\/g, '\\');
+                    // Decode up to the last complete escape; an escape split
+                    // across fragments is decoded once the rest arrives. Once
+                    // the closing quote is in, everything left is decoded.
+                    const { text: unescapedContent, consumed } = decodeJsonStringPrefix(newRawContent, contentComplete);
 
                     if (unescapedContent.length > 0) {
                       console.log('[ClaudeProvider] 📝 Streaming content:', unescapedContent.substring(0, 30));
@@ -548,7 +528,7 @@ export class ClaudeProvider extends BaseAIProvider {
                       };
 
                       // Update how much we've sent
-                      streamContentBuffer = rawContent;
+                      streamContentBuffer = rawContent.substring(0, streamContentBuffer.length + consumed);
                     }
                   }
                 }

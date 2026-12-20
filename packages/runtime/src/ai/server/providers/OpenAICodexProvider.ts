@@ -5,6 +5,7 @@ import os from 'os';
 import crypto from 'crypto';
 import OpenAI from 'openai';
 import { BaseAgentProvider } from './BaseAgentProvider';
+import type { SteerTurnResult } from '../AIProvider';
 import { buildUserMessageAddition } from './documentContextUtils';
 import { describeUnusableWorkspacePath } from './workspacePreconditions';
 import { DEFAULT_MODELS } from '../../modelConstants';
@@ -22,7 +23,7 @@ import {
 import { AgentCapabilities, BUILTIN_AGENT_CAPABILITIES } from '../agentCapabilities';
 import type { FileChangeFidelity } from '../providerFileTracking';
 import { CodexSDKProtocol } from '../protocols/CodexSDKProtocol';
-import { CodexAppServerProtocol, type CodexAppServerHostBindings } from '../protocols/CodexAppServerProtocol';
+import { CodexAppServerProtocol, type CodexAppServerHostBindings, type CodexAppServerMessage } from '../protocols/CodexAppServerProtocol';
 import {setCodexShellTrackingHost} from '../protocols/codexAppServer/shellTracking';
 import { AgentProtocol, ProtocolEvent, ProtocolSession } from '../protocols/ProtocolInterface';
 import { isNonRenderingAppServerItemStarted } from '../transcript/parsers/CodexAppServerRawParser';
@@ -64,7 +65,9 @@ export type CodexTransport = 'sdk' | 'app-server';
  * separate API key (e.g. ChatGPT-account auth flows through `~/.codex/auth.json`).
  */
 export interface CodexProtocol extends AgentProtocol {
+  sendMessage(session: ProtocolSession, message: CodexAppServerMessage): AsyncIterable<ProtocolEvent>;
   setApiKey?(apiKey: string): void;
+  steerCurrentTurn?(session: ProtocolSession, text: string): Promise<SteerTurnResult>;
 }
 
 interface ProtocolSessionIdleScheduler {
@@ -638,6 +641,7 @@ export class OpenAICodexProvider extends BaseAgentProvider {
    * built-in list when they know the model; the catalog does not report them.
    */
   static modelsFromCatalog(catalogModels: CodexCatalogModel[], ...metadataSources: AIModel[][]): AIModel[] {
+    const appServer = OpenAICodexProvider.codexTransportResolver?.() !== 'sdk';
     const metadataById = new Map<string, AIModel>();
     for (const source of metadataSources) {
       for (const model of source) {
@@ -658,6 +662,7 @@ export class OpenAICodexProvider extends BaseAgentProvider {
         id: ModelIdentifier.create('openai-codex', catalogModel.id).combined,
         name: catalogModel.displayName || discovered?.name || builtIn?.name || catalogModel.id,
         ...(catalogModel.effortLevels ? { effortLevels: catalogModel.effortLevels } : {}),
+        ...(appServer && catalogModel.supportsCodexFast ? { supportsCodexFast: true } : {}),
         provider: 'openai-codex' as AIProviderType,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(maxTokens !== undefined ? { maxTokens } : {}),
@@ -1390,6 +1395,9 @@ export class OpenAICodexProvider extends BaseAgentProvider {
       // Send message using protocol -- adapter parses all events
       for await (const event of this.protocol.sendMessage(session, {
         content: prompt,
+        ...(this.transport === 'app-server' && documentContext?.codexServiceTier && {
+          serviceTierForTurn: documentContext.codexServiceTier,
+        }),
         attachments,
         sessionId,
         mode: documentContext?.mode || 'agent',
@@ -2928,6 +2936,20 @@ export class OpenAICodexProvider extends BaseAgentProvider {
     await this.protocol.compactSession(session);
   }
 
+  async steerCurrentTurn(sessionId: string, message: string): Promise<SteerTurnResult> {
+    const session = this.liveProtocolSessions.get(sessionId);
+    if (!session || this.transport !== 'app-server' || !this.protocol.steerCurrentTurn) {
+      return { delivered: false };
+    }
+    const result = await this.protocol.steerCurrentTurn(session, message);
+    if (result.delivered) {
+      // A persistence failure after acceptance must also preserve the draft.
+      await this.logAgentMessage(sessionId, this.getProviderName(), 'input', JSON.stringify({ prompt: message }),
+        { deliveredMidTurn: true }, false, undefined, true);
+    }
+    return result;
+  }
+
   /** Whether this provider's active transport can compact in-place. */
   supportsCompaction(): boolean {
     return typeof this.protocol.compactSession === 'function';
@@ -2941,6 +2963,7 @@ export class OpenAICodexProvider extends BaseAgentProvider {
   getAgentCapabilities(): AgentCapabilities {
     return {
       ...BUILTIN_AGENT_CAPABILITIES['openai-codex'],
+      midTurnInput: this.transport === 'app-server' && typeof this.protocol.steerCurrentTurn === 'function',
       compaction: this.supportsCompaction() ? 'rpc' : 'unsupported',
     };
   }

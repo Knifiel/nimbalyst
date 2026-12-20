@@ -15,20 +15,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Approving a plan can start its implementation in a new worktree, and sessions an agent spawns into a new worktree get the repositories last picked in the new-worktree dialog and the project's worktree setup, starting once the setup command finishes
 - A worktree name you type in the new-worktree dialog becomes its branch exactly (`feat/x` gives `worktree/feat/x` in a `feat-x` folder), and invalid or clashing names are flagged instead of renamed.
 - The GitHub panel can point at any repository in a multi-repo project, chosen from a picker in its header and remembered per project; a PR opened as a worktree branches from that repository
+- Dashboards (alpha): on desktop, you can open `*.dashboard.html` files in an isolated preview. **Connect dashboard** lets you review prepared sources together and choose which fields to share once or on a schedule. **Refresh all** rereads all scheduled reports immediately. A source can name a Run Manager target that Refresh runs in the background before rereading its report. Editing a dashboard keeps its approved access, and the toolbar says it changed since approval
+- Extensions can show their own widget for their tool calls in the agent transcript, an extension tool can wait for you to answer in that widget, and a widget can send a message to its session
+- Extensions can add their own mode to the Agent mode right panel. It works with the session beside it and can send that session messages labelled as from the extension
+- Claude Code sessions show an MCP tool's app inside its tool card, with the tool's text result collapsed beneath it and the network sources it may reach listed in the card header. The app can call its own server's tools and send messages to the session, also after the agent has replied, can open in its own tab, can open http and https links in your browser, and follows the light or dark theme
+- Choose Fast or Standard for each Codex session on supported models, or leave it on Config to follow your Codex settings
+- Send into the running turn now works for text-only messages in Codex app-server sessions, with a warning and a copy of your text if delivery is uncertain
 
 ### Changed
 <!-- Changes to existing functionality go here -->
 - New Agent sessions start with the right pane open or closed as you last chose
 - A worktree of a repository cloned inside the project uses the project's agent trust instead of asking again; the clone opened on its own does not take the project's trust
+- Run Manager no longer requires developer mode
 
 ### Fixed
 <!-- Bug fixes go here -->
+- Links from a page to a teammate's tracker item stay in that item's Links and backlinks instead of disappearing
+- On iOS and Android, an OpenCode tool with a large output still shows its tool card, with the output shortened
+- A session's Files Edited list no longer goes empty when loading its file links fails
+- Files with accented or non-Latin names show their git status in the file tree
+- On the SQLite database, the AI edit diff compares against the real starting version of a file instead of a guessed one
+- Text an LM Studio or Claude (API key) agent writes into a document keeps its backslashes and special characters, instead of gaining stray line breaks or raw escape codes
+- Project file sync no longer deletes synced docs when the workspace folder or a linked folder is replaced at its path, when a file is evicted to an iCloud placeholder, or when a newer version from another device could not be written here
+- An agent's file search returns an empty result when nothing matches, instead of reporting an error
+- The transcript no longer jumps back to a pending permission request when you scroll it back into view
+- File links in a meta-agent session's transcript open the file instead of doing nothing
+- Relative file links in a transcript, such as `docs/plan.md`, open the file
+- Answering a tool permission no longer brings back the session's waiting-for-input badge, and with two permissions open the badge stays on until both are answered
 - Looping status indicators animate in steps at about 10 frames per second and pause when the window is unfocused or minimized
 - Installing or removing a theme keeps the built-in themes available
 - Double-clicking a local image in the editor opens it in its default app
 - Project file sync retries when it temporarily can't get a sign-in token
 - Tracker type changes pending when the connection drops are sent again on reconnect
 - Stop cancels the active request in Claude chats using an API key
+- Tracker field edits, kanban card moves and archive actions that fail to save show an error with the reason, instead of appearing to do nothing
 - Changing model visibility or default effort in Settings skips a redundant model list refresh
 - A worktree of a repository cloned inside the project is created next to the project instead of inside it, and the new-worktree dialog names the repository it branches from.
 - Archiving or deleting a worktree no longer deletes another repository's checkout of the same project that sits inside the worktree's folder
@@ -39,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Long sessions no longer stall the app after every tool call, and their file edits are linked to the tool calls that made them again
 - Several long agent sessions running at once no longer exhaust the app's memory while linking file edits to tool calls
 - On installs that use the SQLite database, each file Claude Code edits is now linked to the exact tool call that made the edit, so several edits to one file keep their own links, and once every edit in a session is linked the app no longer re-reads that session's transcript after each tool call. A file an agent created now also shows as a new file, not as an edit, in that tool call's changes.
+- Improved contrast for run sheet step and finding labels, progress markers, and decision text and controls, including the disabled Answer button.
 
 ### Removed
 <!-- Removed features go here -->

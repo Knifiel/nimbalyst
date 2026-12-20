@@ -63,6 +63,8 @@ export interface DocumentContext {
 
   // Session context (populated by backend before sending to provider)
   sessionType?: SessionType;
+  /** Codex app-server override for this turn only. Absent inherits the thread setting. */
+  codexServiceTier?: 'default' | 'priority';
   hasBeenNamed?: boolean;  // Session already has a caller-assigned name; suppresses in-band self-naming
   permissionsPath?: string;  // Path for permission lookups (may differ from worktreePath)
   mcpConfigWorkspacePath?: string;  // Path for MCP config lookup (parent project for worktrees)
@@ -97,27 +99,54 @@ export interface DocumentContext {
   };
 }
 
-export type PromptActor = 'human' | 'agent' | 'system';
+export type PromptActor = 'human' | 'agent' | 'system' | 'extension' | 'mcp-app';
 
 export type PromptProvenanceOrigin =
   | 'composer'
   | 'session-orchestration'
   | 'child-session-update'
   | 'mobile'
-  | 'automation';
+  | 'automation'
+  | 'extension-widget'
+  | 'extension-panel'
+  | 'mcp-app';
 
 export type OrchestrationMessageKind = 'instruction' | 'report' | 'status' | 'question' | 'error';
 
-export interface PromptProvenance {
+export interface ExtensionWidgetPromptSource {
+  actor: 'extension';
+  origin: 'extension-widget';
+  extensionId: string;
+  toolCallId: string;
+}
+
+export interface ExtensionPanelPromptSource {
+  actor: 'extension';
+  origin: 'extension-panel';
+  extensionId: string;
+  panelId: string;
+}
+
+export interface McpAppPromptSource {
+  actor: 'mcp-app';
+  origin: 'mcp-app';
+  serverName: string;
+  toolCallId: string;
+}
+
+export type PromptProvenance = (
+  | { actor: Exclude<PromptActor, 'extension' | 'mcp-app'>; origin: Exclude<PromptProvenanceOrigin, 'extension-widget' | 'extension-panel' | 'mcp-app'> }
+  | ExtensionWidgetPromptSource
+  | ExtensionPanelPromptSource
+  | McpAppPromptSource
+) & {
   messageKind?: OrchestrationMessageKind;
-  actor: PromptActor;
-  origin: PromptProvenanceOrigin;
   originSessionId?: string;
   queuedPromptId?: string;
   originOrgId?: string;
   originConversationId?: string;
   originMessageId?: string;
-}
+};
 
 export interface AgentWakePromptOrigin {
   policyKey: string;
@@ -398,6 +427,8 @@ export interface AIModel {
    * effort selector then follows `effortLevels.ts`' static rules.
    */
   effortLevels?: EffortLevel[];
+  /** The active Codex transport and this model's catalog entry support Fast. */
+  supportsCodexFast?: boolean;
 }
 
 export interface AIModelCost {

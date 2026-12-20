@@ -59,6 +59,7 @@
     "@excalidraw/excalidraw": "0.18.1",
     "@floating-ui/react": "^0.27.19",
     "@huggingface/transformers": "^3.8.1",
+    "@modelcontextprotocol/ext-apps": "1.1.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@monaco-editor/react": "^4.7.0",
     "@nimbalyst/collab-adapters": "workspace:*",
@@ -119,6 +120,7 @@
     "onnxruntime-common": "1.21.0",
     "onnxruntime-node": "1.21.0",
     "openai": "^6.9.1",
+    "parse5": "7.3.0",
     "pathe": "^2.0.3",
     "pdfjs-dist": "^4.10.38",
     "pkce-challenge": "^5.0.0",
@@ -425,6 +427,10 @@
           "**/package.json",
           "**/dist/**",
           "**/claude-plugin/**",
+          "dashboards/samples/*.dashboard.html",
+          "dashboards/collectors/*.mjs",
+          "dashboards/collectors/lib/*.mjs",
+          "dashboards/collectors/README.md",
           "!**/node_modules/**"
         ]
       },
