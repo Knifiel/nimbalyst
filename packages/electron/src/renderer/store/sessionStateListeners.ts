@@ -22,6 +22,7 @@
  * - Message reloads (ai:message-logged) for sessions not currently mounted
  */
 
+import { hostSessionShownIn } from './atoms/hostSessions';
 import { canvasWorkingSetRegistry } from '@nimbalyst/runtime/canvas/canvasPresence';
 import { store } from '@nimbalyst/runtime/store';
 import {
@@ -95,6 +96,7 @@ const transcriptAccumulator = new TranscriptStreamAccumulator({
   // Keep events while a load is in flight: its snapshot may predate them.
   isSessionTracked: (sessionId) =>
     isSessionDataResident(store.get(sessionStoreAtom(sessionId))) || isSessionLoadInFlight(sessionId),
+  isSessionViewed: sessionViewRetention.isViewed,
   // A rebuild held behind the on-screen transcript (#919) is released by a
   // reload; some writers never send one.
   requestSnapshot: (sessionId) => {
@@ -210,6 +212,8 @@ function ensureMultiProjectSubscribers(): void {
  * workstream's active child, or the selected session itself.
  */
 function getCurrentlyViewedSessionId(workspacePath: string): string | null {
+  // While the project shows a remote host session, no local session is being looked at.
+  if (hostSessionShownIn(store.get, workspacePath)) return null;
   const selectedWorkstream = store.get(selectedWorkstreamAtom(workspacePath));
   if (!selectedWorkstream) return null;
   return store.get(workstreamActiveChildAtom(selectedWorkstream.id)) || selectedWorkstream.id;
