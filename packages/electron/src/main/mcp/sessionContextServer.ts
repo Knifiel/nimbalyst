@@ -658,7 +658,8 @@ async function handleScheduleWakeup(args: {
   const row = await getSessionWakeupsStore().create({
     id,
     sessionId,
-    workspaceId,
+    // The project, whose window it waits for; the caller's path may be a worktree.
+    workspaceId: session.workspacePath || workspaceId,
     prompt,
     reason,
     fireAt,

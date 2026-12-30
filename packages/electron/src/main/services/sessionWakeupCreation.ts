@@ -6,12 +6,13 @@
  */
 
 import { BrowserWindow } from 'electron';
+import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import type { SessionWakeup, SessionWakeupsStore } from './PGLiteSessionWakeupsStore';
 import { SessionWakeupScheduler } from './SessionWakeupScheduler';
 
 export interface CreateWakeupRequest {
   sessionId: string;
-  /** The project path the session's window is keyed on, not a worktree path. */
+  /** The path of the turn; the session's project, whose window it waits for, is what gets stored. */
   workspacePath: string;
   prompt: string;
   reason: string;
@@ -22,10 +23,11 @@ export async function createSessionWakeup(
   store: SessionWakeupsStore,
   request: CreateWakeupRequest,
 ): Promise<SessionWakeup> {
+  const session = await AISessionsRepository.get(request.sessionId);
   const row = await store.create({
     id: `wakeup-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
     sessionId: request.sessionId,
-    workspaceId: request.workspacePath,
+    workspaceId: session?.workspacePath || request.workspacePath,
     prompt: request.prompt,
     reason: request.reason,
     fireAt: request.fireAt,
