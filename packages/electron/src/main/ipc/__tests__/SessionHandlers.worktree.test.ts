@@ -16,6 +16,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => Promise<any>>(),
   db: null as any,
+  userData: `${process.env.TMPDIR || '/tmp'}/session-worktree-userdata-${process.pid}`,
   query: null as null | ((sql: string, params?: unknown[]) => Promise<any>),
   recordUsage: vi.fn(),
   sendEvent: vi.fn(),
@@ -23,7 +24,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({
-  app: { getPath: () => `${process.env.TMPDIR || '/tmp'}/session-worktree-userdata`, on: vi.fn(), getName: () => 'x', getVersion: () => '1' },
+  app: { getPath: () => h.userData, on: vi.fn(), getName: () => 'x', getVersion: () => '1' },
   ipcMain: { handle: vi.fn(), on: vi.fn() },
   BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: h.sent } }] },
 }));
@@ -126,6 +127,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await h.db?.close?.();
   fs.rmSync(base, { recursive: true, force: true });
+  fs.rmSync(h.userData, { recursive: true, force: true });
 });
 beforeEach(() => {
   h.query = null;

@@ -11,10 +11,10 @@ import path from 'node:path';
 import { cleanup, renderHook } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({ handlers: new Map<string, (...args: any[]) => Promise<any>>(), db: null as any, broken: false }));
+const h = vi.hoisted(() => ({ handlers: new Map<string, (...args: any[]) => Promise<any>>(), db: null as any, broken: false, userData: `${process.env.TMPDIR || '/tmp'}/open-worktree-session-userdata-${process.pid}` }));
 
 vi.mock('electron', () => ({
-  app: { getPath: () => `${process.env.TMPDIR || '/tmp'}/open-worktree-session-userdata`, on: vi.fn(), getName: () => 'x', getVersion: () => '1' },
+  app: { getPath: () => h.userData, on: vi.fn(), getName: () => 'x', getVersion: () => '1' },
   ipcMain: { handle: vi.fn(), on: vi.fn() },
   BrowserWindow: { getAllWindows: () => [] },
 }));
@@ -67,6 +67,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await h.db?.close?.();
   fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(h.userData, { recursive: true, force: true });
 });
 beforeEach(async () => {
   vi.clearAllMocks();
