@@ -15,6 +15,7 @@ const h = vi.hoisted(() => {
   const { EventEmitter } = require('node:events') as typeof import('node:events');
   return {
     ipcMain: new EventEmitter(),
+    trayResolved: vi.fn(),
     rows: [] as Array<{ sessionId: string; toolUseId: string; result: any }>,
     reservations: new Map<string, unknown>(),
     handlers: new Map<string, (...args: any[]) => any>(),
@@ -28,7 +29,7 @@ const h = vi.hoisted(() => {
   };
 });
 
-vi.mock('electron', () => ({ ipcMain: h.ipcMain }));
+vi.mock('electron', () => ({ ipcMain: h.ipcMain, BrowserWindow: { getAllWindows: () => [] } }));
 vi.mock('../../../utils/logger', () => ({ logger: { main: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } }));
 vi.mock('../../../mcp/tools/interactivePromptTranscript', () => ({
   persistInteractivePromptToolResult: vi.fn(async (a: { sessionId: string; toolUseId: string; result: any }) => { h.rows.push(a); }),
@@ -52,7 +53,7 @@ vi.mock('../../../database/PGLiteDatabaseWorker', () => ({ database: { query: vi
 vi.mock('../CommitProposalExecution', () => ({ cancelCommitProposalOnce: vi.fn(), acceptsCommitProposalResponse: vi.fn() }));
 vi.mock('../../SessionCommitService', () => ({ SessionCommitService: {} }));
 vi.mock('@nimbalyst/runtime/storage/repositories/TranscriptMigrationRepository', () => ({ TranscriptMigrationRepository: { hasService: () => false } }));
-vi.mock('../../../tray/TrayManager', () => ({ TrayManager: { getInstance: () => ({ onPromptResolved: vi.fn() }) } }));
+vi.mock('../../../tray/TrayManager', () => ({ TrayManager: { getInstance: () => ({ onPromptResolved: h.trayResolved }) } }));
 vi.mock('../../../mcp/tools/codexToolCallResolver', () => ({
   resolveRequestUserInputPromptTargets: (id: string) => ({ promptId: id, waiterPromptIds: [id] }),
 }));
@@ -124,6 +125,24 @@ const answerQuestion = (sendMessageHandler: () => unknown, questionId: string) =
 };
 
 describe('an answer for a card with no live waiter', () => {
+  // The app restarted while a trust confirmation was open. Resuming with
+  // { allow: true } would tell the agent it was approved when nothing was applied.
+  it('closes a host confirmation without delivering the yes to the agent or another form', async () => {
+    h.provider = 'openai-codex';
+    const otherForm = vi.fn();
+    h.ipcMain.on(`request-user-input-response:${sid}:__fallback__`, otherForm);
+    const resume = vi.fn(async () => undefined);
+    configureRequestUserInputResume(resume);
+
+    expect(await respondToForm('host-confirm-1')).toMatchObject({ success: false, error: expect.stringContaining('nothing was changed') });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(otherForm).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+    expect(h.queued.size).toBe(0);
+    expect(h.rows).toEqual([expect.objectContaining({ toolUseId: 'host-confirm-1', result: expect.objectContaining({ cancelled: true, answers: {} }) })]);
+  });
+
   it('closes its own form and leaves the live form and its turn alone', async () => {
     const liveForm = vi.fn();
     h.ipcMain.on(`request-user-input-response:${sid}:toolu_live`, vi.fn());
@@ -133,6 +152,8 @@ describe('an answer for a card with no live waiter', () => {
     configureRequestUserInputResume(resume);
     try {
       expect(await respondToForm('toolu_stale')).toMatchObject({ success: true });
+      expect(setSessionPendingPrompt).not.toHaveBeenCalledWith(sid, false);
+      expect(h.trayResolved).not.toHaveBeenCalledWith(sid);
 
       expect(liveForm).not.toHaveBeenCalled();
       expect(h.rows).toEqual([expect.objectContaining({ toolUseId: 'toolu_stale', result: expect.objectContaining({ cancelled: false }) })]);
@@ -170,6 +191,28 @@ describe('an answer for a card with no live waiter', () => {
         prompt: '[Resuming after answering a question]\n\nQ: stale',
         documentContext: { promptOrigin: 'interactive-question' },
       })]);
+    } finally {
+      clearLiveInteractivePrompt(sid);
+    }
+  });
+
+  it.each(['answer', 'cancel'])('leaves the live Gemini question alone on %s, closing its own card', async (action) => {
+    h.provider = 'antigravity-gemini-agent';
+    const liveQuestion = vi.fn();
+    h.ipcMain.on(`ask-user-question:${sid}`, liveQuestion);
+    noteLiveInteractivePrompt(sid);
+    const card = `ask-${sid}-stale`;
+    try {
+      if (action === 'answer') {
+        expect(await answerQuestion(vi.fn(), card)).toEqual({ success: true });
+      } else {
+        registerInteractivePromptHandlers({ sendMessageHandler: vi.fn(), driveQueuedPrompts: vi.fn(), publishQueueStateToSync: vi.fn() } as any);
+        expect(await h.handlers.get('claude-code:cancel-question')!({}, { questionId: card, sessionId: sid })).toMatchObject({ success: true });
+      }
+
+      expect(liveQuestion).not.toHaveBeenCalled();
+      // The source is what publishes the row while Gemini waits on another card.
+      expect(h.rows).toEqual([expect.objectContaining({ toolUseId: card, source: 'antigravity-gemini-agent' })]);
     } finally {
       clearLiveInteractivePrompt(sid);
     }

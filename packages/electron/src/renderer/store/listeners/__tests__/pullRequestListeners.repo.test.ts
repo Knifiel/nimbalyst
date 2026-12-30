@@ -45,12 +45,12 @@ describe('the GitHub panel\'s remembered repository', () => {
   });
 
   it('detects the remote of the repository remembered for the workspace', async () => {
-    mocks.detectRemote.mockResolvedValue({ remote: 'acme/api', host: 'github.com' });
+    mocks.detectRemote.mockResolvedValue({ remote: 'acme/api', host: 'github.com', remoteName: 'upstream' });
 
     dispose = initPullRequestListeners();
 
     await vi.waitFor(() => expect(store.get(prRemoteAtom)).toEqual({
-      workspacePath: '/work', repoPath: '/work/api', remote: 'acme/api', host: 'github.com',
+      workspacePath: '/work', repoPath: '/work/api', remote: 'acme/api', host: 'github.com', remoteName: 'upstream',
     }));
     expect(mocks.detectRemote).toHaveBeenCalledWith('/work', '/work/api');
   });

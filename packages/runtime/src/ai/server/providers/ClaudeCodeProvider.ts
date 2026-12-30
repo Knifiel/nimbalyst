@@ -158,7 +158,7 @@ import {
   wantsPromptSuggestion,
 } from './claudeCode/promptSuggestionWait';
 import { injectPendingTeammateMessages } from './claudeCode/teammateInjection';
-import { hydrateTaskListItems, persistCurrentTasks, persistCurrentTodos, stopStaleRunningTasks } from './claudeCode/sessionMetadataWrites';
+import { hydrateTaskListItems, persistCurrentTaskList, persistCurrentTasks, persistCurrentTodos, stopStaleRunningTasks } from './claudeCode/sessionMetadataWrites';
 import { adoptAcknowledgedLaunch, applySystemTaskChunk, recordBackgroundEvidence, type TrackedSystemTask } from './claudeCode/systemTaskChunks';
 import {
   raceNextChunkWithStallWatchdog,
@@ -178,7 +178,7 @@ import { buildTurnCompleteUsage, finishTurn, handleTurnError, type TurnEpilogueH
 import { fromDbBoolean } from '../../../core/dbBoolean';
 import { agentToolActivity } from '../agentToolActivity';
 import { claudeShellEndTurn, claudeShellPost, takeClaudeShellAttributedFiles } from '../claudeShellTracking';
-import { applyTaskListMutation, sortTaskList, type TaskListItem } from './claudeCode/taskListReconstruct';
+import { applyTaskListMutation, type TaskListItem } from './claudeCode/taskListReconstruct';
 import { exitPlanModeDenialReason, type ExitPlanModeResponse } from '../../exitPlanModeDeferral';
 
 
@@ -229,8 +229,9 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
   // Per-process guard for the best-effort default phase fallback.
   private sessionPhaseFallbackAppliedFor: Set<string> = new Set();
 
-  // Session-naming mode, decided ONCE per session (this provider instance is
-  // per-session) and then frozen. See buildSystemPrompt for the full rationale.
+  // Session-naming mode, decided ONCE per session and then frozen. Saved in the
+  // session's metadata, because a session outlives this instance (#2343).
+  // See buildSystemPrompt for the full rationale.
   // DO NOT recompute this per turn from the live hasBeenNamed flag — that flag
   // flips false->true when the agent names itself in-band on turn 1, which would
   // flip the appended system prompt on turn 2 and bust the whole prompt cache.
@@ -238,11 +239,11 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
 
   // Git snapshot stated in the system prompt, resolved ONCE per session and then
   // frozen — same invariant as outOfBandNamingDecision above, same reason
-  // (#1177). `gitContextFrozen` covers the failure case too: if the first
+  // (#1177), saved with it. This covers the failure case too: if the first
   // resolve times out we freeze to "no git context" rather than acquiring one on
   // turn 2, because adding the section later is the same cache miss.
-  private gitContextFrozen = false;
   private frozenGitContext: string | undefined = undefined;
+  private promptContextReady: Promise<void> | undefined = undefined;
   // Read together from session metadata before the synchronous prompt build.
   private frozenSessionDirective: string | undefined = undefined;
   private frozenInstructions?: ClaudeInstructionPreference;
@@ -934,7 +935,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
         {
           getAgentRole: (sid) => this.getAgentRole(sid),
           getWorkflowPreset: (sid) => this.getWorkflowPreset(sid),
-          ensureGitContext: (wp) => this.ensureGitContext(wp),
+          ensureGitContext: (wp) => this.ensureGitContext(wp, sessionId, documentContext),
           ensureSessionPromptInputs: async (sid, meta) => {
             if (meta) {
               this.frozenSessionDirective = await this.getSessionDirective(sid);
@@ -1046,8 +1047,10 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
       this.adoptionPending = false;
       ClaudeCodeProvider.streamingInstances.add(this);
       this.teammateIdleMessagePending = false;
-      // Only a fresh turn takes steered messages: an adopted one may be reading
-      // the CLI's own turn about a settled task (#1978).
+      // An adopted turn takes steered messages once the CLI answers its message
+      // or starts its own turn (see the bind block in the chunk loop); until
+      // then it may be reading the CLI's own turn about a settled task
+      // (#1978, #2341).
       this.leadReplyPending = !adopted;
       this.steeredUnanswered.clear();
       // Reset per-turn background-drain state (defensive; also reset in finally).
@@ -1398,6 +1401,12 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
             }
           }
           const beforeOwnReply = bindUuid !== null;
+          // An adopted turn's own reply has started: steerable from here on.
+          // A `result` frame is excluded: a steer between it and the
+          // `leadReplyPending = false` below would be accepted but not tracked.
+          if (adopted && bindUuid === null && unsentWake === null && !state.completeEmitted && chunk?.type !== 'result') {
+            this.leadReplyPending = true;
+          }
 
           // #1978: a steered message the turn's last model request missed is
           // answered by the CLI in a turn of its own right after this result.
@@ -1834,7 +1843,8 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
                   break;
                 }
 
-                yield { type: 'error', error: errorMessage };
+                // A user chunk here is a slash command's stderr, not a failed turn.
+                yield { type: 'error', error: errorMessage, ...(errorChunk?.type === 'user' && { isCommandStderr: true }) };
                 break;
               }
 
@@ -2546,27 +2556,31 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
    * CLI has answered it (see `steeredUnanswered`).
    *
    * `delivered: false` means nothing was sent and the caller still owns the
-   * message: no turn is running, the turn already has its result, it was
-   * interrupted, or it is draining background work or reading the CLI's own
-   * turn. Not `leadQuery.streamInput()`: that waits for the turn's result and
-   * then closes stdin, the "Stream closed" failure the persistent prompt
-   * stream exists to avoid.
+   * message: no turn is running, the turn already has its result or was
+   * interrupted, it is draining background work, handing off its query, or
+   * (an adopted turn) still reading the CLI's own turn before the CLI answered
+   * its message, or waiting for the next-prompt suggestion. Not
+   * `leadQuery.streamInput()`: that waits for the turn's result and then
+   * closes stdin, the "Stream closed" failure the persistent prompt stream
+   * exists to avoid.
    */
   async steerCurrentTurn(sessionId: string, message: string): Promise<SteerTurnResult> {
     const text = message.trim();
     const controller = this.promptController;
-    if (
-      !text
-      || !this.leadQuery
-      || !this.leadReplyPending
-      || !controller || controller.isEnded()
-      || this.wasInterrupted
-      || this.drainingBackgroundTasks
-      || this.awaitingPromptSuggestion
-      || this.liveWake
-      || this.drainHandoff
-      || this.promptEndTimer !== null
-    ) {
+    const refusal = !text ? 'empty'
+      : !this.leadQuery ? 'no-turn'
+        : !this.leadReplyPending ? 'no-reply-pending'
+          : !controller || controller.isEnded() ? 'prompt-stream-closed'
+            : this.wasInterrupted ? 'interrupted'
+              : this.drainingBackgroundTasks ? 'draining'
+                : this.liveWake ? 'live-wake'
+                  : this.awaitingPromptSuggestion ? 'awaiting-suggestion'
+                    : this.drainHandoff ? 'handoff'
+                      : this.promptEndTimer !== null ? 'result-received'
+                        : null;
+    // `!controller` is repeated for type narrowing; `refusal` already covers it.
+    if (refusal || !controller) {
+      console.log(`[CLAUDE-CODE] STEER: refused (${refusal}) for ${sessionId}`);
       return { delivered: false };
     }
 
@@ -2583,6 +2597,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     }, STEER_DELIVERY_TIMEOUT_MS);
     if (!delivered) {
       this.steeredUnanswered.delete(uuid);
+      console.log(`[CLAUDE-CODE] STEER: refused (delivery-failed) for ${sessionId}`);
       return { delivered: false };
     }
     console.log(`[CLAUDE-CODE] STEER: handed a message to the running turn of ${sessionId} (#1978)`);
@@ -3468,23 +3483,7 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
 
   private async emitTaskListUpdate(sessionId: string | undefined): Promise<void> {
     if (!sessionId) return;
-    try {
-      const { AISessionsRepository } = await import('../../../storage/repositories/AISessionsRepository');
-      const currentSession = await AISessionsRepository.get(sessionId);
-      const currentMetadata = currentSession?.metadata || {};
-
-      await AISessionsRepository.updateMetadata(sessionId, {
-        metadata: {
-          ...currentMetadata,
-          // Sorted by numeric id so the board renders in creation order.
-          currentTaskList: sortTaskList(this.taskListItems.values()),
-        }
-      });
-
-      this.emit('message:logged', { sessionId, direction: 'output' });
-    } catch (error) {
-      console.error('[CLAUDE-CODE] Failed to update session metadata with task list:', error);
-    }
+    await persistCurrentTaskList(sessionId, this.taskListItems, () => this.emit('message:logged', { sessionId, direction: 'output' }));
   }
 
   /**
@@ -4482,27 +4481,57 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
 
 
   /**
-   * Resolve the session's git snapshot on the first turn and freeze it.
-   * `buildSystemPrompt` is synchronous, so this must be awaited before it runs.
+   * Resolve the session's git snapshot and naming decision on the first turn and
+   * freeze them. `buildSystemPrompt` is synchronous, so this must be awaited
+   * before it runs.
    *
    * #1177: the frozen-ness is the whole point. We disable the CLI's own
    * git-status block because it is regenerated from the live working tree by
    * every resumed turn's process, invalidating the message prefix behind it.
    * Replacing it with a section that ALSO moves between turns would fix nothing.
-   * The flag is set before the await so a concurrent second turn cannot resolve
-   * a second value, and a rejected loader freezes to no context.
+   * Overlapping turns share one promise, so they cannot resolve two values.
+   *
+   * #2343: the values are saved on the session because a restart or an archive
+   * replaces this instance. A failed read rejects and is retried on the next
+   * turn: resolving again could overwrite the values the cached prompt has.
    */
-  protected async ensureGitContext(workspacePath?: string): Promise<void> {
-    if (this.gitContextFrozen) return;
-    this.gitContextFrozen = true;
-    if (!workspacePath || !ClaudeCodeDeps.gitContextLoader) return;
+  protected ensureGitContext(workspacePath?: string, sessionId?: string, documentContext?: DocumentContext): Promise<void> {
+    this.promptContextReady ??= this.freezePromptContext(workspacePath, sessionId, documentContext?.hasBeenNamed === true)
+      .catch((error) => {
+        this.promptContextReady = undefined;
+        throw error;
+      });
+    return this.promptContextReady;
+  }
+
+  private async freezePromptContext(workspacePath: string | undefined, sessionId: string | undefined, namedOutOfBand: boolean): Promise<void> {
+    const { claudePromptContext: saved } = await this.sessionDirectives.getPromptInputs(sessionId);
+    if (saved) {
+      this.frozenGitContext = saved.gitContext;
+      this.outOfBandNamingDecision = saved.namedOutOfBand;
+      return;
+    }
+
+    let gitContext = '';
     try {
-      this.frozenGitContext = (await ClaudeCodeDeps.gitContextLoader(workspacePath)) || undefined;
+      if (workspacePath) gitContext = (await ClaudeCodeDeps.gitContextLoader?.(workspacePath)) || '';
     } catch (error) {
       // Degrade to no git context for the life of the session. A hung `git
       // status` froze new agent sessions once already (#929) — never let this
       // block a turn, and never retry it later.
       console.warn('[CLAUDE-CODE] Failed to resolve git context:', error);
+    }
+    this.frozenGitContext = gitContext;
+    this.outOfBandNamingDecision = namedOutOfBand;
+
+    if (!sessionId || !workspacePath) return;
+    try {
+      // '' and not null for "none": the SQLite metadata merge drops null keys.
+      await AISessionsRepository.updateMetadata(sessionId, {
+        metadata: { claudePromptContext: { gitContext, namedOutOfBand } },
+      });
+    } catch (error) {
+      console.warn('[CLAUDE-CODE] Failed to save the prompt context:', error);
     }
   }
 
@@ -4543,9 +4572,10 @@ export class ClaudeCodeProvider extends BaseAgentProvider {
     //   between turns -> a full system_changed cache miss on turn 2 of every
     //   multi-turn session, re-billing the entire ~47k prefix uncached. That
     //   costs far more than the ~630 tokens the naming change saves.
-    //   The first build happens BEFORE the agent's in-band naming runs, so
-    //   hasBeenNamed here means "named by a caller", which is exactly the signal
-    //   we want. Freeze it. Invariant covered by
+    //   The session's first turn runs BEFORE the agent's in-band naming, so
+    //   hasBeenNamed there means "named by a caller", which is exactly the signal
+    //   we want. ensureGitContext freezes it then and saves it for the providers
+    //   that later resume the session (#2343). Invariant covered by
     //   ClaudeCodeProvider.sessionNaming.test.ts ("stable after ... named
     //   mid-session" asserts turn2 === turn1 byte-for-byte).
     if (this.outOfBandNamingDecision === undefined) {

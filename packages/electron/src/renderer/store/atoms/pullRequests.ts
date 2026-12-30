@@ -30,6 +30,8 @@ export interface PrRemoteInfo {
   workspacePath: string;
   remote: string;
   host: string;
+  /** The git remote it was read from, such as `origin` or `upstream`. */
+  remoteName?: string;
   /** The repository whose remote this is; the workspace root when unset */
   repoPath?: string;
 }

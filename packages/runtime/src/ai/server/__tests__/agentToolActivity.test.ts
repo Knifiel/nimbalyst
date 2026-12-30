@@ -33,8 +33,17 @@ describe('agent tool activity', () => {
     r.started('claude', 'read', 'Read', { file_path: '/workspace/a.ts' });
     r.started('claude', 'grep', 'Grep', { pattern: 'x' });
     r.started('claude', 'task', 'Task', { prompt: 'go' });
+    r.started('claude', 'cat', 'Bash', { command: 'cat a.ts | head -20' });
     expect(r.writerEvidence('claude', '/workspace/a.ts', at())).toBe('idle');
     expect(r.activeSessions('/workspace/a.ts', at())).toEqual([]);
+  });
+
+  it.each(['git diff', 'git log -p | head -20', 'rg foo src'])('counts %s as a possible writer, because its configuration can run a program', (command) => {
+    const { r, at } = registry();
+    r.declare('claude', '/workspace');
+    r.started('claude', 'bash', 'Bash', { command });
+    expect(r.writerEvidence('claude', '/workspace/a.ts', at())).toBe('possible');
+    expect(r.activeSessions('/workspace/a.ts', at())).toEqual(['claude']);
   });
 
   it('keeps a backgrounded command open past its acknowledgement until the turn ends', () => {

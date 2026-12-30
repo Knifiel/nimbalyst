@@ -41,39 +41,68 @@ export interface QueueDriveAttemptDeps<W> {
    * even for send-now; the deferred send-now replays once the call settles.
    */
   isCommitProposalInFlight?(sessionId: string): boolean;
+  /** Is a question from another project, or the answer to one, still pending? */
+  hasPendingProjectAsk?(sessionId: string): Promise<boolean>;
   resolveWindow(workspacePath: string, allowAutoOpen: boolean): Promise<WindowResolution<W>>;
   failAllPending(sessionId: string, errorMessage: string): Promise<number>;
   dispatch(input: { sessionId: string; workspacePath: string; window: W; reason: DriveReason }): Promise<boolean>;
+  /** Informational log for a routine deferral (expected backpressure). */
+  logInfo?(message: string): void;
   logWarn(message: string): void;
 }
 
 /**
- * Only a remote-originated delivery may open a window. Boot recovery must not
- * race window restore into a wall of duplicate windows, and a scheduled wakeup
- * keeps its existing "wait until the user opens the project" contract.
+ * Only a remote-originated delivery may open a window, or a question between
+ * projects and its answer (ask_project), which the asked project's user allowed.
+ * Retries of that drive run under other reasons; `projectAsk` carries its
+ * permission to them, for as long as such a prompt is pending.
+ * Boot recovery must not race window restore into a wall of duplicate windows,
+ * and a scheduled wakeup keeps its existing "wait until the user opens the project" contract.
  */
 export function allowsAutoOpen(reason: DriveReason): boolean {
-  return reason === 'mobile-control' || reason === 'mobile-index' || reason === 'send-now';
+  return reason === 'mobile-control' || reason === 'mobile-index' || reason === 'send-now' || reason === 'project-ask';
+}
+
+export function isProjectAskPrompt(row: { documentContext?: { promptProvenance?: { origin?: string } } | null }): boolean {
+  const origin = row.documentContext?.promptProvenance?.origin;
+  return origin === 'project-question' || origin === 'project-answer';
 }
 
 export async function runQueueDriveAttempt<W>(
   deps: QueueDriveAttemptDeps<W>,
-  input: { sessionId: string; workspacePath: string; reason: DriveReason },
+  input: { sessionId: string; workspacePath: string; reason: DriveReason; projectAsk?: boolean },
 ): Promise<DriveOutcome> {
-  const { sessionId, workspacePath, reason } = input;
+  const { sessionId, workspacePath, reason, projectAsk } = input;
 
   const pendingIds = await deps.listPendingIds(sessionId);
   if (pendingIds.length === 0) {
     return { kind: 'nothing-pending' };
   }
 
-  const isBlocked = () =>
-    deps.isCommitProposalInFlight?.(sessionId)
-    || (reason !== 'send-now' && deps.isAwaitingUserInput?.(sessionId))
-    || ((deps.isChainActive(sessionId) || deps.isSessionBusy(sessionId)) && !deps.canDispatchIntoDrain?.(sessionId));
-  if (isBlocked()) return { kind: 'deferred', reason: 'session-busy' };
+  const blockedCondition = ():
+    | 'commit-in-flight'
+    | 'awaiting-user-input'
+    | 'session-busy'
+    | null => {
+    if (deps.isCommitProposalInFlight?.(sessionId)) return 'commit-in-flight';
+    if (reason !== 'send-now' && deps.isAwaitingUserInput?.(sessionId)) return 'awaiting-user-input';
+    if ((deps.isChainActive(sessionId) || deps.isSessionBusy(sessionId)) && !deps.canDispatchIntoDrain?.(sessionId)) {
+      return 'session-busy';
+    }
+    return null;
+  };
+  const deferFor = (condition: string): DriveOutcome => {
+    deps.logInfo?.(
+      `[AIService] queue drive (${reason}): session ${sessionId} pending=${pendingIds.join(',')} blocked by ${condition}`,
+    );
+    return { kind: 'deferred', reason: 'session-busy' };
+  };
+  const blocked = blockedCondition();
+  if (blocked) return deferFor(blocked);
 
-  const resolved = await deps.resolveWindow(workspacePath, allowsAutoOpen(reason));
+  const mayOpen = (reason !== 'project-ask' && allowsAutoOpen(reason))
+    || ((reason === 'project-ask' || !!projectAsk) && !!await deps.hasPendingProjectAsk?.(sessionId));
+  const resolved = await deps.resolveWindow(workspacePath, mayOpen);
   if (resolved.kind === 'terminal') {
     const failed = await deps.failAllPending(
       sessionId,
@@ -89,7 +118,10 @@ export async function runQueueDriveAttempt<W>(
   }
 
   // Window resolution can yield while a question, commit, or another turn starts.
-  if (reason === 'held-report' && isBlocked()) return { kind: 'deferred', reason: 'session-busy' };
+  if (reason === 'held-report') {
+    const heldBy = blockedCondition();
+    if (heldBy) return deferFor(heldBy);
+  }
   const dispatched = await deps.dispatch({
     sessionId,
     workspacePath,

@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'path';
+import { logger } from '../../utils/logger';
 
 /**
  * Infer a session worktree path from a file path an agent touched.
@@ -33,15 +35,40 @@ export function inferWorktreePathFromFilePath(
   return worktreePath;
 }
 
+/** Shell operators that end a word without a space before them. */
+const SHELL_OPERATOR = /[;&|()<>`]/;
+
+function isExistingDirectory(target: string): boolean {
+  return fs.statSync(target).isDirectory();
+}
+
+/** Whether a failed lookup shows that nothing is there, rather than that it could not be checked. */
+function isNotThere(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 /**
  * Infer a session worktree path from a shell command an agent ran (e.g. a
  * `cd .../<workspace>_worktrees/<name>` or a path argument). Same trust gate
  * as {@link inferWorktreePathFromFilePath}: only the session's own worktree
  * namespace is honored, `..` is rejected, and the result can never escape it.
+ *
+ * The caller stores the answer as the session's root, so a folder that does
+ * not exist is not returned; one the command creates is found after it has run.
+ *
+ * Shell syntax is deliberately not parsed. The name ends at whitespace, a
+ * quote or a slash. If no such folder exists, the name is cut at its first
+ * shell operator, since `cd <worktree>; ls` has no space before the semicolon
+ * (#2309). It is not cut when a quote touches either end of it, because the
+ * operator may then belong to the name.
+ *
+ * `isDirectory` answers or throws like `fs.statSync(path).isDirectory()`.
  */
 export function inferWorktreePathFromCommand(
   command: string | undefined,
-  workspacePath: string
+  workspacePath: string,
+  isDirectory: (target: string) => boolean = isExistingDirectory,
 ): string | null {
   if (!command || !workspacePath) return null;
   const normalizedWorkspace = path.normalize(workspacePath);
@@ -52,9 +79,30 @@ export function inferWorktreePathFromCommand(
 
   const after = normalizedCommand.slice(idx + worktreePrefix.length);
   const worktreeName = after.split(/[\s'"\r\n\\/]/)[0];
-  if (!worktreeName || worktreeName.includes('..')) return null;
+  if (!worktreeName || worktreeName === '.' || worktreeName.includes('..')) return null;
 
   const result = path.resolve(path.join(`${normalizedWorkspace}_worktrees`, worktreeName));
   if (!result.startsWith(worktreePrefix.slice(0, -1))) return null;
-  return result;
+  try {
+    if (isDirectory(result)) return result;
+  } catch (error) {
+    if (!isNotThere(error)) {
+      logger.main.warn('[worktreeInference] Could not check a worktree folder named in a command; using it unchecked', error);
+      return result;
+    }
+  }
+
+  const operatorAt = worktreeName.search(SHELL_OPERATOR);
+  if (operatorAt === -1) return null;
+  const touchesQuote = [normalizedCommand[idx - 1], after[worktreeName.length]]
+    .some((char) => char === '"' || char === "'");
+  const shortName = worktreeName.slice(0, operatorAt);
+  if (touchesQuote || !shortName || shortName === '.') return null;
+
+  const shortResult = path.resolve(path.join(`${normalizedWorkspace}_worktrees`, shortName));
+  try {
+    return isDirectory(shortResult) ? shortResult : null;
+  } catch {
+    return null;
+  }
 }

@@ -18,6 +18,9 @@ export function findFreshInteractiveResponse(
     // Codex tool-call ids don't line up. Ignored for a Claude Code waiter, whose
     // id is its card's own (see isClaudeCodeToolUseId).
     matchAnyId?: boolean;
+    // Unique ids of the session's known prompts. A row naming one that is not
+    // in acceptedIds answers another prompt, so matchAnyId skips it.
+    knownPromptIds?: { has(id: string): boolean };
   },
 ): Record<string, unknown> | null {
   const matchAnyId = options.matchAnyId === true
@@ -34,12 +37,11 @@ export function findFreshInteractiveResponse(
     try {
       const content = JSON.parse(message.content) as Record<string, unknown>;
       if (content.type !== options.expectedType) continue;
-      const matches = matchAnyId
-        || options.idFields.some((field) => {
-          const value = content[field];
-          return typeof value === "string" && options.acceptedIds.has(value);
-        });
-      if (matches) return content;
+      const ids = options.idFields
+        .map((field) => content[field])
+        .filter((id): id is string => typeof id === "string");
+      if (ids.some((id) => options.acceptedIds.has(id))) return content;
+      if (matchAnyId && !ids.some((id) => options.knownPromptIds?.has(id))) return content;
     } catch {
       // Non-JSON transcript rows are unrelated to interactive responses.
     }

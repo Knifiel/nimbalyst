@@ -8,6 +8,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
+import { settingAnchor } from '../settingsControls';
 
 interface WorktreeSetupPanelProps {
   workspacePath: string;
@@ -60,7 +61,7 @@ export const WorktreeSetupPanel: React.FC<WorktreeSetupPanelProps> = ({ workspac
         </p>
       </div>
 
-      <label className="worktree-setup-copy flex flex-col gap-1.5">
+      <label {...settingAnchor('project-worktree-setup.copy')} className="worktree-setup-copy flex flex-col gap-1.5">
         <span className="text-[12px] font-semibold text-[var(--nim-text)] uppercase tracking-wider">Files to copy</span>
         <span className="text-[12px] text-[var(--nim-text-muted)]">Paths relative to the project, one per line, such as <code>.env</code> or <code>api/.env</code>.</span>
         <textarea
@@ -73,7 +74,7 @@ export const WorktreeSetupPanel: React.FC<WorktreeSetupPanelProps> = ({ workspac
         />
       </label>
 
-      <label className="worktree-setup-command flex flex-col gap-1.5">
+      <label {...settingAnchor('project-worktree-setup.command')} className="worktree-setup-command flex flex-col gap-1.5">
         <span className="text-[12px] font-semibold text-[var(--nim-text)] uppercase tracking-wider">Setup command</span>
         <input
           type="text"

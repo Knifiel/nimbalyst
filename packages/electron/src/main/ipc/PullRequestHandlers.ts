@@ -15,7 +15,6 @@
 import { BrowserWindow } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createGit } from '../services/gitClient';
 import log from 'electron-log/main';
 import { safeHandle, safeOn } from '../utils/ipcRegistry';
 import { ghCliDetector, type GhCliStatus } from '../services/GhCliDetector';
@@ -26,8 +25,9 @@ import {
   type ReviewThreadsResult,
 } from '../services/GhApiService';
 import { computePrPermissions, type PrPermissions } from '../services/prPermissions';
-import { GitStatusService } from '../services/GitStatusService';
+import { GitStatusService, PullRequestRemoteError } from '../services/GitStatusService';
 import { GitWorktreeService } from '../services/GitWorktreeService';
+import { fetchPullRequestHead } from '../services/pullRequestHeadFetch';
 import { createWorktreeStore, type Worktree } from '../services/WorktreeStore';
 import { gitOperationLock } from '../services/GitOperationLock';
 import { gitRefWatcher } from '../file/GitRefWatcher';
@@ -61,6 +61,7 @@ import type {
   PullRequestCommitRow,
   PullRequestCheckRow,
 } from '../services/PullRequestsStore';
+import { redactRemoteAddresses } from '../../shared/orgProjectWalk';
 import { errorResponse, ghErrorResponse, type IPCResponse } from './githubIpcErrors';
 
 const logger = log.scope('PullRequestHandlers');
@@ -86,6 +87,31 @@ function emitPrListUpdated(workspacePath: string, remote: string): void {
   }
 }
 
+
+/**
+ * Re-fetch a pull request (cache-bypass) after an action that already
+ * succeeded on GitHub. A failure is logged, not thrown.
+ *
+ * Args:
+ *     service (ReturnType<typeof getService>): The GitHub API service.
+ *     workspaceId (string): The workspace path.
+ *     remote (string): The `owner/repo` remote.
+ *     number (number): The pull request number.
+ *     action (string): The action that ran, for the log line.
+ */
+async function refreshPullRequestAfterAction(
+  service: ReturnType<typeof getService>,
+  workspaceId: string,
+  remote: string,
+  number: number,
+  action: string,
+): Promise<void> {
+  try {
+    await service.getPullRequest(workspaceId, remote, number, { noCache: true });
+  } catch (error: unknown) {
+    logger.warn(`pr:${action} succeeded but the refresh failed`, { remote, number, error });
+  }
+}
 
 /**
  * The repository a PR request is about: one of the project's repositories
@@ -213,7 +239,7 @@ export function registerPullRequestHandlers(): void {
       _event,
       workspacePath: string,
       repoPath?: string,
-    ): Promise<IPCResponse<{ remote: string; host: string } | null>> => {
+    ): Promise<IPCResponse<{ remote: string; host: string; remoteName: string } | null>> => {
       if (!workspacePath) {
         return { success: false, error: 'workspacePath required' };
       }
@@ -484,8 +510,9 @@ export function registerPullRequestHandlers(): void {
         const service = getService();
         await service.approvePullRequest(workspaceId, remote, number, body);
         // Refresh detail (cache-bypass) so the new review shows up; surface to
-        // other windows.
-        await service.getPullRequest(workspaceId, remote, number, { noCache: true });
+        // other windows. The approval is already done on GitHub, so a failed
+        // refresh is logged rather than reported as a failed approval.
+        await refreshPullRequestAfterAction(service, workspaceId, remote, number, 'approve');
         emitPrListUpdated(workspaceId, remote);
         return { success: true, data: { ok: true } };
       } catch (error: unknown) {
@@ -540,7 +567,9 @@ export function registerPullRequestHandlers(): void {
           commitMessage,
         });
         // Re-fetch (cache-bypass) so the PR flips to merged in the cache + UI.
-        await service.getPullRequest(workspaceId, remote, number, { noCache: true });
+        // The merge is already done on GitHub, so a failed refresh is logged
+        // rather than reported as a failed merge.
+        await refreshPullRequestAfterAction(service, workspaceId, remote, number, 'merge');
         emitPrListUpdated(workspaceId, remote);
         if (result.merged) {
           // Tracker lifecycle: prMergedStatus-role transition / merge comment
@@ -567,6 +596,7 @@ export function registerPullRequestHandlers(): void {
       workspacePath: string,
       remote: string,
       number: number,
+      remoteName?: string,
       repoPath?: string,
     ): Promise<IPCResponse<Worktree>> => {
       if (!workspacePath || !remote || !number) {
@@ -595,18 +625,7 @@ export function registerPullRequestHandlers(): void {
         const branchName = await gitOperationLock.withLock(
           sourceRepo,
           'pr-fetch',
-          async () => {
-            const git = createGit(sourceRepo);
-            const local = await git.branchLocal();
-            let candidate = `pr-${number}`;
-            let suffix = 2;
-            while (local.all.includes(candidate)) {
-              candidate = `pr-${number}-${suffix}`;
-              suffix += 1;
-            }
-            await git.fetch('origin', `pull/${number}/head:${candidate}`);
-            return candidate;
-          },
+          () => fetchPullRequestHead(sourceRepo, remote, number, remoteName),
         );
 
         // Create the worktree on a branch based off the fetched PR head, then
@@ -639,8 +658,19 @@ export function registerPullRequestHandlers(): void {
         const linked = await worktreeStore.get(worktree.id);
         return { success: true, data: linked ?? worktree };
       } catch (error: unknown) {
-        logger.error('pr:open-worktree failed', { remote, number, error });
-        return errorResponse(error);
+        logger.error('pr:open-worktree failed', {
+          remote,
+          number,
+          error: redactRemoteAddresses(error instanceof Error ? error.message : String(error)),
+        });
+        // The panel shows this text. Git quotes remote URLs, which can carry
+        // credentials, so only the refusal written for the user is passed on.
+        return {
+          success: false,
+          error: error instanceof PullRequestRemoteError
+            ? error.message
+            : 'Could not open this pull request in a worktree. Check your git remote connection and logs for details.',
+        };
       }
     },
   );

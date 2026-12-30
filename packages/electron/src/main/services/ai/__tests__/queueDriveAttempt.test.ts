@@ -17,6 +17,7 @@ function createDeps(overrides: Partial<QueueDriveAttemptDeps<FakeWindow>> = {}) 
     resolveWindow: vi.fn(async () => ({ kind: 'window', window: { id: 1 }, opened: false }) as const),
     failAllPending: vi.fn(async () => 0),
     dispatch: vi.fn(async () => true),
+    logInfo: vi.fn(),
     logWarn: vi.fn(),
     ...overrides,
   };
@@ -27,6 +28,11 @@ const run = (deps: QueueDriveAttemptDeps<FakeWindow>, reason: DriveReason = 'mob
   runQueueDriveAttempt(deps, { sessionId: 's1', workspacePath: '/ws', reason });
 
 describe('runQueueDriveAttempt', () => {
+  it('does not let a removed delegation auto-open a window for unrelated pending prompts', async () => {
+    const deps = createDeps({ hasPendingProjectAsk: async () => false });
+    await run(deps, 'project-ask');
+    expect(deps.resolveWindow).toHaveBeenCalledWith('/ws', false);
+  });
   it('never resolves a window when nothing is pending', async () => {
     const deps = createDeps({ listPendingIds: vi.fn(async () => []) });
 
@@ -111,6 +117,57 @@ describe('runQueueDriveAttempt', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  // #2341: a routine deferral is expected backpressure, not a warning. The
+  // returned reason stays 'session-busy', and the info log names which check
+  // held the queue.
+  it.each<[string, Partial<QueueDriveAttemptDeps<FakeWindow>>]>([
+    ['awaiting-user-input', { isAwaitingUserInput: () => true }],
+    ['commit-in-flight', { isCommitProposalInFlight: () => true }],
+    ['session-busy', { isChainActive: () => true }],
+  ])('logs %s as info when it defers as session-busy', async (condition, override) => {
+    const deps = createDeps(override);
+
+    expect(await run(deps, 'renderer-trigger')).toEqual({ kind: 'deferred', reason: 'session-busy' });
+    expect(deps.resolveWindow).not.toHaveBeenCalled();
+    expect(deps.logInfo).toHaveBeenCalledWith(expect.stringContaining(condition));
+    expect(deps.logWarn).not.toHaveBeenCalled();
+  });
+
+  it('test_edge_logs_the_held_report_deferral_as_info_not_warning', async () => {
+    let waiting = false;
+    const deps = createDeps({
+      isAwaitingUserInput: () => waiting,
+      resolveWindow: async () => {
+        waiting = true;
+        return { kind: 'window', window: { id: 1 }, opened: false };
+      },
+    });
+
+    expect(await run(deps, 'held-report')).toEqual({ kind: 'deferred', reason: 'session-busy' });
+    expect(deps.dispatch).not.toHaveBeenCalled();
+    expect(deps.logInfo).toHaveBeenCalledWith(expect.stringContaining('awaiting-user-input'));
+    expect(deps.logWarn).not.toHaveBeenCalled();
+  });
+
+  it('test_edge_defers_without_crashing_when_logInfo_is_not_supplied', async () => {
+    const deps = createDeps({ isChainActive: () => true });
+    delete deps.logInfo;
+
+    expect(await run(deps)).toEqual({ kind: 'deferred', reason: 'session-busy' });
+    expect(deps.logWarn).not.toHaveBeenCalled();
+  });
+
+  it('test_edge_keeps_warning_when_the_workspace_is_missing', async () => {
+    const deps = createDeps({
+      resolveWindow: vi.fn(async () => ({ kind: 'terminal', reason: 'workspace-missing' }) as const),
+      failAllPending: vi.fn(async () => 1),
+    });
+
+    expect(await run(deps)).toEqual({ kind: 'failed', reason: 'workspace-missing' });
+    expect(deps.logWarn).toHaveBeenCalledWith(expect.stringContaining('workspace missing'));
+    expect(deps.logInfo).not.toHaveBeenCalled();
+  });
+
   it('defers as no-window rather than dropping the prompt', async () => {
     const deps = createDeps({
       resolveWindow: vi.fn(async () => ({ kind: 'deferred', reason: 'no-window' }) as const),
@@ -153,6 +210,8 @@ describe('runQueueDriveAttempt', () => {
   it('only lets a remote-originated delivery open a window', () => {
     expect(allowsAutoOpen('mobile-control')).toBe(true);
     expect(allowsAutoOpen('mobile-index')).toBe(true);
+    expect(allowsAutoOpen('project-ask')).toBe(true);
+    expect(allowsAutoOpen('meta-agent')).toBe(false);
     // Boot recovery would race window restore; a wakeup keeps its existing
     // "wait for the user to open the project" contract.
     expect(allowsAutoOpen('boot-recovery')).toBe(false);

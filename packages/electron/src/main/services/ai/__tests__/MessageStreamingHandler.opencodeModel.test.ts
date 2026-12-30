@@ -1,7 +1,10 @@
 // @vitest-environment node
 
 import { EventEmitter } from "events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   pushChange: vi.fn(),
@@ -112,7 +115,7 @@ vi.mock("../../../window/WindowManager", () => ({
 }));
 
 vi.mock("../../SessionFileTracker", () => ({
-  sessionFileTracker: { trackUserMessage: vi.fn() },
+  sessionFileTracker: { trackUserMessage: vi.fn(), trackToolExecution: vi.fn() },
 }));
 
 vi.mock("../../CodexEditWindowRegistry", () => ({
@@ -211,6 +214,7 @@ vi.mock("../../tutorial/tutorialAnalytics", () => ({
 }));
 
 import { MessageStreamingHandler } from "../MessageStreamingHandler";
+import { inferWorktreePathFromCommand, inferWorktreePathFromFilePath } from "../worktreeInference";
 import { parseActionPromptsFile } from "../../ActionPromptParser";
 import { ModelRegistry } from "@nimbalyst/runtime/ai/server/ModelRegistry";
 import { logger } from '../../../utils/logger';
@@ -266,6 +270,7 @@ async function runTurn(options: {
   session: Record<string, unknown>;
   provider: RecordingProvider;
   sessionManager?: Record<string, unknown>;
+  adoptWorktreeForSession?: (session: any, worktreePath: string) => Promise<void>;
 }) {
   mocks.providerFactory.createProvider.mockReturnValue(options.provider);
 
@@ -295,6 +300,9 @@ async function runTurn(options: {
     tryDispatchNextQueuedPrompt: vi.fn(async () => false),
     requestQueueDrive: vi.fn(),
     createToolHandler: vi.fn(() => vi.fn()),
+    inferWorktreePathFromCommand,
+    inferWorktreePathFromFilePath,
+    adoptWorktreeForSession: options.adoptWorktreeForSession,
   };
 
   await new MessageStreamingHandler(service as never).handle(
@@ -484,6 +492,179 @@ describe("MessageStreamingHandler OpenCode context usage", () => {
     expect(persisted.contextWindow).toBeUndefined();
     // Compaction reset the context, not what the session has spent.
     expect(persisted.totalTokens).toBe(132);
+  });
+});
+
+describe("MessageStreamingHandler worktree adoption from Bash", () => {
+  let root: string;
+  let workspacePath: string;
+  let worktree: string;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.providerFactory.getProvider.mockReturnValue(null);
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "nim-worktree-adoption-"));
+    workspacePath = path.join(root, "app");
+    worktree = path.join(`${workspacePath}_worktrees`, "task");
+  });
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  /**
+   * Runs one turn whose Bash calls start and finish as `steps` says, and records
+   * each adoption. `adopt` runs before the session is moved and `attachWatcher`
+   * after, in the order AIService does it.
+   */
+  async function adoptions(
+    steps: (step: (type: string, toolCall: Record<string, unknown>) => Record<string, unknown>) => Generator<Record<string, unknown>>,
+    adopt: (worktreePath: string) => void = () => {},
+    attachWatcher: (worktreePath: string) => void = () => {},
+    log: string[] = [],
+  ) {
+    class BashProvider extends RecordingProvider {
+      async *sendMessage() {
+        for (const chunk of steps((type, toolCall) => ({ type, toolCall }))) {
+          yield chunk;
+          log.push(`${chunk.type} handled`);
+        }
+      }
+    }
+    await runTurn({
+      session: openCodeSession({ id: "worktree-session", workspacePath }),
+      provider: new BashProvider(),
+      adoptWorktreeForSession: async (session, worktreePath) => {
+        if (session.worktreePath === worktreePath) return;
+        adopt(worktreePath);
+        session.worktreePath = worktreePath;
+        log.push(`adopted ${path.basename(worktreePath)}`);
+        attachWatcher(worktreePath);
+      },
+    });
+    return log;
+  }
+
+  const bash = (command: string, id = "call-1"): Record<string, unknown> => ({ id, name: "Bash", arguments: { command } });
+
+  it("adopts a worktree the command created when its result arrives, not before", async () => {
+    const log = await adoptions(function* (step) {
+      const call = bash(`mkdir -p ${worktree}`);
+      yield step("tool_call", call);
+      fs.mkdirSync(worktree, { recursive: true });
+      call.result = "done";
+      yield step("tool_result", call);
+    });
+    expect(log).toEqual(["tool_call handled", "adopted task", "tool_result handled"]);
+  });
+
+  it("does not adopt from a command that failed", async () => {
+    const log = await adoptions(function* (step) {
+      const call = bash(`mkdir -p ${worktree} && false`);
+      yield step("tool_call", call);
+      fs.mkdirSync(worktree, { recursive: true });
+      Object.assign(call, { result: "exit 1", isError: true });
+      yield step("tool_result", call);
+    });
+    expect(log).toEqual(["tool_call handled", "tool_result handled"]);
+  });
+
+  it("does not return to an earlier worktree when its command finishes last", async () => {
+    fs.mkdirSync(worktree, { recursive: true });
+    fs.mkdirSync(`${worktree}-2`);
+    const log = await adoptions(function* (step) {
+      const slow = bash(`cd ${worktree} && sleep 5`);
+      yield step("tool_call", slow);
+      yield step("tool_call", bash(`cd ${worktree}-2 && ls`, "call-2"));
+      slow.result = "done";
+      yield step("tool_result", slow);
+    });
+    expect(log).toEqual(["adopted task", "tool_call handled", "adopted task-2", "tool_call handled", "tool_result handled"]);
+  });
+
+  it.each([
+    ["names an existing worktree", true],
+    ["creates another worktree and finishes first", false],
+  ])("does not move to a worktree created by an earlier command when a later one %s", async (_, exists) => {
+    const later = `${worktree}-later`;
+    if (exists) fs.mkdirSync(later, { recursive: true });
+    const log = await adoptions(function* (step) {
+      const slow = bash(`mkdir -p ${worktree}`);
+      yield step("tool_call", slow);
+      const second = bash(`mkdir -p ${later}`, "call-2");
+      yield step("tool_call", second);
+      fs.mkdirSync(later, { recursive: true });
+      second.result = "done";
+      yield step("tool_result", second);
+      fs.mkdirSync(worktree, { recursive: true });
+      slow.result = "done";
+      yield step("tool_result", slow);
+    });
+    expect(log.filter((entry) => entry.startsWith("adopted"))).toEqual(["adopted task-later"]);
+    expect(log.filter((entry) => entry === "tool_result handled")).toHaveLength(2);
+  });
+
+  /** A command creates `worktree` and finishes after `selectLater` moved the session to an existing one. */
+  function* lateCreation(
+    step: (type: string, toolCall: Record<string, unknown>) => Record<string, unknown>,
+    selectLater: (target: string) => Record<string, unknown>,
+  ) {
+    const slow = bash(`mkdir -p ${worktree}`);
+    yield step("tool_call", slow);
+    fs.mkdirSync(`${worktree}-b`, { recursive: true });
+    yield selectLater(`${worktree}-b`);
+    fs.mkdirSync(worktree, { recursive: true });
+    slow.result = "done";
+    yield step("tool_result", slow);
+  }
+  const fileChange = (target: string) => ({
+    type: "pre_edit_snapshot",
+    preEditSnapshot: { toolUseId: "edit-1", authoritative: true, entries: [{ path: path.join(target, "a.ts"), content: "" }] },
+  });
+  const failFor = (name: string, message: string) => (worktreePath: string) => {
+    if (path.basename(worktreePath) === name) throw new Error(message);
+  };
+
+  it("does not move away from a worktree a later command selected before its watcher failed", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = await adoptions(
+      (step) => lateCreation(step, (target) => step("tool_call", bash(`cd ${target} && ls`, "call-2"))),
+      undefined,
+      failFor("task-b", "watcher failed"),
+    );
+    expect(log).toEqual(["tool_call handled", "adopted task-b", "tool_call handled", "tool_result handled"]);
+    expect(consoleError.mock.calls.flat().map(String)).toContain("Error: watcher failed");
+  });
+
+  it("adopts a created worktree when a later command failed before it selected one", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = await adoptions(
+      (step) => lateCreation(step, (target) => step("tool_call", bash(`cd ${target} && ls`, "call-2"))),
+      failFor("task-b", "database unavailable"),
+    );
+    expect(log).toEqual(["tool_call handled", "tool_call handled", "adopted task", "tool_result handled"]);
+  });
+
+  it("does not move away from a worktree a later file change selected", async () => {
+    const log = await adoptions((step) => lateCreation(step, fileChange));
+    expect(log).toEqual(["tool_call handled", "adopted task-b", "pre_edit_snapshot handled", "tool_result handled"]);
+  });
+
+  // This error is not caught per chunk, so no older result can follow it.
+  it("ends the turn on the worktree a file change selected when its watcher failed", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const log: string[] = [];
+    await expect(adoptions((step) => lateCreation(step, fileChange), undefined, failFor("task-b", "watcher failed"), log))
+      .rejects.toThrow("watcher failed");
+    expect(log).toEqual(["tool_call handled", "adopted task-b"]);
+    expect(consoleError.mock.calls.flat().map(String)).toContain("Error: watcher failed");
+  });
+
+  it("finishes the turn when adoption on a result fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const log = await adoptions(function* (step) {
+      const call = bash(`mkdir -p ${worktree}`);
+      yield step("tool_call", call);
+      fs.mkdirSync(worktree, { recursive: true });
+      yield step("tool_result", call);
+    }, () => { throw new Error("database unavailable"); });
+    expect(log).toEqual(["tool_call handled", "tool_result handled"]);
   });
 });
 

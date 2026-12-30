@@ -241,6 +241,17 @@ export const SDK_DISABLED_AT_CLIENT = [
  * here burning client CPU to produce something nobody receives.
  */
 export const INTENTIONALLY_DROPPED = [
+  // Read in UserCurrent.
+  'ai_provider_start_failed',
+  'composer_typed',
+  'composer_viewed',
+  'extension_start_failed',
+  'main_process_error',
+  'mcp_server_start_failed',
+  'window_process_gone',
+  'window_unresponsive',
+  'remote_host_list_migration',
+  'remote_host_list_opened',
   'account_deletion_completed',
   'account_deletion_confirmed',
   'account_deletion_failed',

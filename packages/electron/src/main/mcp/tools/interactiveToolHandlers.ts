@@ -12,6 +12,7 @@ import { findWindowIdForWorkspacePath } from "../mcpWorkspaceResolver";
 import { setSessionPendingPrompt } from "../../services/ai/pendingPromptPersistence";
 import { getGitSubprocessEnv } from "../../services/gitEnv";
 import {
+  extractToolUseIdFromMcpRequest,
   resolveRequestUserInputPromptTargets,
   resolveToolUseIdFromMcpRequest,
 } from "./codexToolCallResolver";
@@ -45,13 +46,16 @@ import { isInteractivePromptClosed } from "../../services/ai/questionTerminalRes
 import {
   clearPendingInteractiveWaiter,
   countPendingInteractiveWaiters,
+  getKnownInteractivePromptIds,
   getRequestUserInputFallbackResponseChannel,
   getRequestUserInputResponseChannel,
   notePendingInteractiveWaiter,
+  noteAnsweredForm,
   shouldSettleFromSessionFallback,
 } from "./interactivePromptFallback";
 import {
   clearLiveInteractivePrompt,
+  hasLiveInteractivePrompt,
   noteLiveInteractivePrompt,
 } from "./interactivePromptLiveness";
 import {
@@ -1503,7 +1507,9 @@ export async function handleRequestUserInput(
 
   // NIM-1981: track this waiter so the session-scoped fallback can be accepted
   // safely when it is the only pending prompt for the session.
-  notePendingInteractiveWaiter(sessionKey);
+  // An id recovered from the transcript is a guess and may be another card's.
+  const ownPromptIds = isGemini || extractToolUseIdFromMcpRequest(request) === promptId ? promptIdAliases : [];
+  notePendingInteractiveWaiter(sessionKey, ownPromptIds);
   // NIM-2208: separate registry (see interactivePromptLiveness) so the
   // stale-prompt reconcile knows this session is genuinely blocked.
   if (sessionId) noteLiveInteractivePrompt(sessionId);
@@ -1521,6 +1527,7 @@ export async function handleRequestUserInput(
       if (settled) return;
       settled = true;
       detachCall?.();
+      if (reason === 'user-responded') noteAnsweredForm(sessionKey, ownPromptIds);
       clearPendingInteractiveWaiter(sessionKey);
       // See handleAskUserQuestion: an abandoned call takes the waiter down but
       // leaves the form standing, because the user has decided nothing.
@@ -1542,8 +1549,8 @@ export async function handleRequestUserInput(
           isCliSession,
           stateManager: getSessionStateManager(),
         }).catch(() => {});
-        // Persist resolved state + push to mobile (this also notifies the tray).
-        void setSessionPendingPrompt(sessionId, false);
+        // The flag and tray belong to the session, even when two forms settle separately.
+        if (!hasLiveInteractivePrompt(sessionId)) void setSessionPendingPrompt(sessionId, false);
         // Notify renderer to clear the pending indicator and remove from atom.
         try {
           BrowserWindow.getAllWindows().forEach((w) => {
@@ -1628,12 +1635,18 @@ export async function handleRequestUserInput(
     const onResponse = (
       _event: unknown,
       result: {
+        promptId?: string;
         answers?: Record<string, unknown>;
         cancelled?: boolean;
         respondedBy?: "desktop" | "mobile";
         reason?: string;
       },
-    ) => settle(result, "ipc", settleReasonFromResponse(result));
+    ) => {
+      // The card's own id, since the waiter may hold only the raw id behind it.
+      // Not for a guessed id: the card may be another waiter's, which still polls.
+      if (ownPromptIds.length > 0 && typeof result.promptId === "string") noteAnsweredForm(sessionKey, [result.promptId]);
+      return settle(result, "ipc", settleReasonFromResponse(result));
+    };
 
     const onFallbackResponse = async (
       _event: unknown,
@@ -1661,6 +1674,7 @@ export async function handleRequestUserInput(
           promptIdAliasSet,
           responsePromptIds,
           pendingWaiterCountForSession: countPendingInteractiveWaiters(sessionKey),
+          knownPromptIds: getKnownInteractivePromptIds(sessionKey),
         })
       ) {
         return;
@@ -1673,6 +1687,8 @@ export async function handleRequestUserInput(
           return;
         }
       }
+      if (settled) return;
+      noteAnsweredForm(sessionKey, responsePromptIds.slice(0, 1));
       settle(result, "ipc-fallback", settleReasonFromResponse(result));
     };
 
@@ -1732,8 +1748,11 @@ export async function handleRequestUserInput(
             acceptedIds: promptIdAliasSet,
             notBefore: responseNotBefore,
             matchAnyId,
+            knownPromptIds: getKnownInteractivePromptIds(sessionKey),
           });
-          if (!content) return;
+          if (!content || settled) return;
+          noteAnsweredForm(sessionKey, [content.promptId, content.rawPromptId]
+            .filter((id): id is string => typeof id === "string").slice(0, 1));
           if (content.cancelled) {
             settle({ cancelled: true, respondedBy: content.respondedBy as "desktop" | "mobile" | undefined }, "db-poll");
           } else {

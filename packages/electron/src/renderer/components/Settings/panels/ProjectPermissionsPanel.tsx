@@ -10,17 +10,20 @@ import { track } from '../../../analytics/track';
  */
 
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
-import { useAtom } from 'jotai';
+import { useAtom, useAtomValue } from 'jotai';
+import { permissionsChangedVersionAtom } from '../../../store/atoms/permissions';
 import {
   workspacePermissionsAtomFamily,
   loadWorkspacePermissions,
   type PermissionMode,
 } from '../../../store/atoms/appSettings';
+import { InboundProjectsSection } from './InboundProjectsSection';
 import {
   PROJECT_TRUST_CHOICE_DESCRIPTIONS,
   PROJECT_TRUST_CHOICE_LABELS,
   getProjectTrustChoice,
 } from '../../ProjectTrustToast/projectTrustChoices';
+import { settingAnchor } from '../settingsControls';
 
 interface ProjectPermissionsPanelProps {
   workspacePath: string;
@@ -62,9 +65,10 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
     }
   }, [workspacePath, setPermissionsState]);
 
+  const permissionsChangedVersion = useAtomValue(permissionsChangedVersionAtom);
   useEffect(() => {
     loadPermissions();
-  }, [loadPermissions]);
+  }, [loadPermissions, permissionsChangedVersion]);
 
   // Track screen open
   useEffect(() => {
@@ -190,6 +194,13 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
     }
   };
 
+  const handleInboundProjectsChanged = async (change: 'add' | 'remove' | 'select') => {
+    await loadPermissions();
+    setSuccess(change === 'select' ? 'Orchestration project updated' : change === 'add' ? 'Target project added' : 'Target project removed');
+    if (change !== 'select') track('permission_setting_changed', { action: `${change}_inbound_project` });
+    setTimeout(() => setSuccess(null), 3000);
+  };
+
   const handleAddUrlPattern = async () => {
     if (!newUrlPattern.trim()) return;
 
@@ -301,7 +312,7 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
       )}
 
       {/* Workspace Trust Section */}
-      <div className="permissions-section mb-6">
+      <div {...settingAnchor('project-agent-permissions.trust')} className="permissions-section mb-6">
         <div className="permissions-section-header text-sm font-medium text-[var(--nim-text)] mb-3">
           <span>Workspace Trust</span>
         </div>
@@ -353,7 +364,7 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
 
       {/* Permission Mode Section - Only show when trusted */}
       {permissions && permissions.permissionMode !== null && (
-        <div className="permissions-section mb-6">
+        <div {...settingAnchor('project-agent-permissions.mode')} className="permissions-section mb-6">
           <div className="permissions-section-header text-sm font-medium text-[var(--nim-text)] mb-3">
             <span>Permission Mode</span>
           </div>
@@ -454,7 +465,7 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
 
       {/* Additional Directories Section - Only show when trusted */}
       {permissions?.permissionMode !== null && (
-        <div className="permissions-section mb-6">
+        <div {...settingAnchor('project-agent-permissions.directories')} className="permissions-section mb-6">
           <div className="permissions-section-header flex items-center gap-2 text-sm font-medium text-[var(--nim-text)] mb-2">
             <span>Additional Directories</span>
             <span className="permissions-section-count text-xs px-1.5 py-0.5 rounded bg-[var(--nim-bg-tertiary)] text-[var(--nim-text-muted)]">{permissions?.additionalDirectories.length || 0}</span>
@@ -498,9 +509,19 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
         </div>
       )}
 
+      {/* Local orchestration configuration; target trust is checked when delegating. */}
+      {!loading && !permissions.error && (
+        <InboundProjectsSection
+          workspacePath={workspacePath}
+          orchestration={permissions.orchestration}
+          onChanged={handleInboundProjectsChanged}
+          onError={setError}
+        />
+      )}
+
       {/* Allowed URL Patterns Section - Only show when trusted */}
       {permissions?.permissionMode !== null && (
-        <div className="permissions-section mb-6">
+        <div {...settingAnchor('project-agent-permissions.urls')} className="permissions-section mb-6">
           <div className="permissions-section-header flex items-center gap-2 text-sm font-medium text-[var(--nim-text)] mb-2">
             <span>Allowed URL Patterns</span>
             <span className="permissions-section-count text-xs px-1.5 py-0.5 rounded bg-[var(--nim-bg-tertiary)] text-[var(--nim-text-muted)]">{permissions?.allowedUrlPatterns?.length || 0}</span>
@@ -655,7 +676,8 @@ export const ProjectPermissionsPanel: React.FC<ProjectPermissionsPanelProps> = (
       {permissions?.permissionMode !== null && (
         permissions?.allowedPatterns.length ||
         permissions?.allowedUrlPatterns?.length ||
-        permissions?.additionalDirectories?.length
+        permissions?.additionalDirectories?.length ||
+        permissions?.inboundProjects.length
       ) ? (
         <div className="permissions-footer pt-4 border-t border-[var(--nim-border)]">
           <button

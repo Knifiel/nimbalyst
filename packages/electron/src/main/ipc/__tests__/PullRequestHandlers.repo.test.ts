@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
     branchLocal: vi.fn().mockResolvedValue({ all: [] }),
     fetch: vi.fn().mockResolvedValue(undefined),
   },
+  /** Remote URLs of each repository, by its path */
+  remotes: {} as Record<string, Record<string, string>>,
   simpleGit: vi.fn(),
 }));
 
@@ -31,10 +33,17 @@ vi.mock('../../utils/ipcRegistry', () => ({
   safeHandle: (name: string, fn: (...args: any[]) => Promise<any>) => mocks.handlers.set(name, fn),
   safeOn: vi.fn(),
 }));
-vi.mock('simple-git', () => ({ simpleGit: (dir: string) => { mocks.simpleGit(dir); return mocks.git; } }));
+vi.mock('simple-git', () => ({
+  simpleGit: (dir: string) => {
+    mocks.simpleGit(dir);
+    const getRemotes = async () => Object.entries(mocks.remotes[dir] ?? {}).map(([name, fetch]) => ({ name, refs: { fetch } }));
+    return { ...mocks.git, getRemotes };
+  },
+}));
 vi.mock('../../services/GhCliDetector', () => ({ ghCliDetector: {} }));
 vi.mock('../../services/prPermissions', () => ({ computePrPermissions: vi.fn() }));
-vi.mock('../../services/GitStatusService', () => ({
+vi.mock('../../services/GitStatusService', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../services/GitStatusService')>()),
   GitStatusService: class { parseGitHubRemote = mocks.parseGitHubRemote; },
 }));
 vi.mock('../../services/GitWorktreeService', () => ({
@@ -69,7 +78,11 @@ registerPullRequestHandlers();
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.parseGitHubRemote.mockResolvedValue({ remote: 'acme/api', host: 'github.com' });
+  mocks.parseGitHubRemote.mockResolvedValue({ remote: 'acme/api', host: 'github.com', remoteName: 'upstream' });
+  mocks.remotes = {
+    '/work': { origin: 'https://github.com/acme/api.git', upstream: 'https://github.com/acme/work.git' },
+    '/work/api': { origin: 'https://github.com/me/api.git', upstream: 'https://github.com/acme/api.git' },
+  };
   mocks.createWorktree.mockResolvedValue({
     id: 'wt', name: 'pr-7', path: '/work_worktrees/pr-7', branch: 'worktree/pr-7', baseBranch: 'pr-7', projectPath: '/work/api',
   });
@@ -90,14 +103,21 @@ describe('the GitHub panel on one of the workspace\'s repositories', () => {
 
     expect(result.success).toBe(false);
     expect(mocks.parseGitHubRemote).not.toHaveBeenCalled();
+
+    const opened = await mocks.handlers.get('pr:open-worktree')!({}, '/work', 'acme/api', 7, 'upstream', '/etc');
+
+    expect(opened.success).toBe(false);
+    expect(opened.error).not.toContain('/etc');
+    expect(mocks.simpleGit).not.toHaveBeenCalled();
+    expect(mocks.createWorktree).not.toHaveBeenCalled();
   });
 
   it('opens a PR worktree from the chosen repository, recorded as the project\'s', async () => {
-    const result = await mocks.handlers.get('pr:open-worktree')!({}, '/work', 'acme/api', 7, '/work/api');
+    const result = await mocks.handlers.get('pr:open-worktree')!({}, '/work', 'acme/api', 7, 'upstream', '/work/api');
 
     expect(result.success).toBe(true);
     expect(mocks.simpleGit).toHaveBeenCalledWith('/work/api');
-    expect(mocks.git.fetch).toHaveBeenCalledWith('origin', 'pull/7/head:pr-7');
+    expect(mocks.git.fetch).toHaveBeenCalledExactlyOnceWith('upstream', 'pull/7/head:pr-7');
     // A clone nested in the project gets its worktrees beside the project
     expect(mocks.createWorktree).toHaveBeenCalledWith('/work/api', expect.objectContaining({
       baseBranch: 'pr-7',
@@ -108,5 +128,21 @@ describe('the GitHub panel on one of the workspace\'s repositories', () => {
       projectPath: '/work',
       sourceFolderPath: '/work/api',
     }));
+  });
+
+  it('refuses when the remote is gone from the chosen repository, though the root still has it', async () => {
+    mocks.remotes = {
+      '/work': { upstream: 'https://github.com/acme/api.git' },
+      '/work/api': { origin: 'https://github.com/me/api.git' },
+    };
+
+    const result = await mocks.handlers.get('pr:open-worktree')!({}, '/work', 'acme/api', 7, 'upstream', '/work/api');
+
+    expect(result).toEqual({
+      success: false,
+      error: 'Git remote "upstream" no longer points at acme/api. Check your git remotes and try again.',
+    });
+    expect(mocks.git.fetch).not.toHaveBeenCalled();
+    expect(mocks.createWorktree).not.toHaveBeenCalled();
   });
 });

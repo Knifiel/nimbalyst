@@ -35,6 +35,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 <!-- Removed features go here -->
 
+## [0.88.1] - 2026-12-30
+
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- iOS message box: the controls line up, several photos can be added at once, photos and camera open as half-height sheets, and images can be pasted.
+- iOS: a long paste is attached as a text file instead of filling the message field; pastes over about 300 KB need this desktop version.
+
+### Fixed
+<!-- Bug fixes go here -->
+- iOS: a prompt queued during a running turn stays in the queue strip, marked Sending then Queued, instead of appearing mid-turn in the transcript.
+- iOS: fixed three cases where the Thinking indicator was missing while a session was running.
+- Change tracking skips named pipes and other non-regular files in a workspace instead of waiting to read them.
+- When many files change at once, the file tree lists each affected folder once per batch.
+- The git snapshot and session-naming choice from a Claude session's first turn are saved with the session and reused after a restart or unarchive.
+- Saved images in earlier chat messages can be shown after a restart without attaching something new first.
+- On macOS, looking up the `agy` command line tool skips the Antigravity editor's launcher of the same name.
+- Project sync: a newer version from another device that arrives during an unchanged local save is still written if a later message about the file cannot be decrypted.
+- Terminals at a fractional display scale, such as 125%, compare whole-pixel sizes, so an unchanged size does not trigger a full repaint on every frame.
+- An agent's tracker update with tags in the wrong format returns an error instead of clearing the item's tags.
+- A tracker item newly received from a teammate shows the date it was created instead of the date it was received.
+- Agent teammates that finish at the same time are each removed from the team's member file.
+- Saving a session's teammates, task board or todos writes only that detail, so it does not overwrite a session phase changed at the same moment.
+- A failed read of an organization's member list leaves your role unresolved instead of treating you as a member.
+- The sessions Kanban board remembers which columns are collapsed in each workspace.
+- Pressing Escape in the message box while a reply is running stops the reply as well as closing an open walkthrough callout.
+- The Permission Options tooltip opens outside the tool approval card, so the card does not cut it off.
+- GIF previews in the transcript use the frame delays set in the file, and a tall GIF shown on its own leaves room for its controls.
+- The desktop sidebar clears a session's waiting-for-input badge after you answer or cancel a form, and keeps it while another form in that session is open.
+- Merging or approving a pull request reports success when GitHub accepted the action but the follow-up refresh failed.
+- Switching projects during a commit keeps the git panel's commit status with the project the commit was started in.
+- In a window with several projects, switching between them keeps each session's open file tabs.
+- A stray backtick in a wiki page does not hide page links in later paragraphs from renames and moves.
+- Built-in letter shortcuts, such as Ctrl+B for the sidebar, match by physical key when the keyboard layout types non-Latin letters, such as Russian.
+- Commit proposals include changes to tracked files inside an ignored folder.
+- On Windows, change tracking skips files that were only read, and committing selected files starts from Git's existing file index so unchanged files are not read again.
+- Windows builds that ship without update configuration check for new versions and report them, but do not try to download or install them.
+- In chat, file paths with spaces or non-Latin letters are linked and open, including Windows and network paths with spaces in inline code.
+- When git times out while the app looks up a project's team, the lookup is tried again instead of recording that the project has no team.
+- Automatic CPU profiles from the SQLite worker are saved in the app's logs folder, where the existing cleanup removes old ones.
+- Opening a pull request in a worktree fetches from the remote the pull request list was read from, such as `upstream` in a fork, and shows the reason when it cannot.
+- A session follows a worktree named in an agent's command only when its folder exists, including an unquoted name directly followed by a shell operator (#2309).
+- Writing or deleting a team tracker type sets aside each leftover local definition file for it as `.bak`, retrying a locked one without stopping the others.
+- Claude Code sessions skip the Git snapshot before a Bash command made up only of simple reads such as `cat`, `grep` or `ls`; `git`, `rg` and others still take it.
+- In Codex and Gemini sessions, an answer to one form does not also answer another open form when its id identifies it; a desktop answer after the call ended is sent as a message.
+- A message sent while Claude background work is running can join the reply in progress once that reply has started.
+
+## [0.88.0] - 2026-12-26
+
+
+### Added
+<!-- New features go here -->
+- Command palette (Cmd/Ctrl+Shift+P): run menu and extension commands, find individual settings, and change simple ones in place.
+- Delegate tasks from one orchestration project to projects you choose, in Settings > Project Permissions (not available for OpenCode sessions).
+- Pin sessions from the iOS app (2.0 or later); pins sync between phone and desktop.
+- Agent messages sent from another session name that session in the transcript, and its project when it differs.
+- Remote hosts (alpha): set up, update and uninstall the agent host on a machine from Settings > Remote hosts.
+- Remote hosts (alpha): a host can have several folders, each with its own group in the session list.
+- After 200 AI prompts, new-session tips can include a dismissible request to star Nimbalyst on GitHub.
+
+### Changed
+<!-- Changes to existing functionality go here -->
+- Switch Project moved from Cmd/Ctrl+Shift+P to Cmd/Ctrl+P; the Projects start page is in the Window menu without a shortcut.
+- An agent can change another project's trust only after you confirm it, in every permission mode.
+- iOS app: a project drawer and floating bottom bar replace the project list screen and the tab control.
+- Remote hosts (alpha): prompts use the host's default model and effort unless you choose one in the composer.
+- Remote hosts (alpha): session rows, status and titles stay current while a host's group is shown.
+- Remote hosts (alpha): an older Nimbalyst refuses to change a host set up by a newer one.
+- Analytics record why AI requests, agents, extensions and windows fail, and whether the message box was seen or typed in.
+
+### Fixed
+<!-- Bug fixes go here -->
+- An open markdown document keeps your edits when an extension loads or is turned on or off.
+- Moving a file, by drag or otherwise, no longer replaces a file with the same name.
+- Files with a byte-order mark, or in UTF-16 or Latin-1, are no longer refused as changed on disk when saved.
+- Binary and oversized files without a viewer show a warning instead of opening as text.
+- Code blocks fenced with four or more backticks open and save correctly.
+- Claude settings and MCP config files that cannot be read are no longer overwritten.
+- A copied shared plan or decision file keeps its own text.
+- Sharing a plan or decision file no longer deletes its tracker row on the next scan.
+- A resumed Claude background agent counts as running, except when it resumes just after the main turn ends.
+- A background agent's own foreground commands are no longer reported as the lead's background tasks.
+- Installing Claude Code plugins at the same time keeps all of them, and a stalled download no longer blocks later installs.
+- The transcript holds its position when earlier messages change height or a Mermaid diagram is redrawn.
+- The agent review panel lists edits made outside the session's checkout.
+- A page button set to a Claude model starts its session with Claude.
+- Archiving a session from the phone updates the desktop session list.
+- iPhone: turning to landscape a second time no longer hides the session sidebar.
+- Local video links play inline in markdown, and YouTube embeds send the Referer their player requires.
+- Windows: PATH lookups no longer run registry commands on the main thread.
+- Switching projects blocks the app for less time when a project has a lot of saved state.
+- `/restart` resumes the session that requested it even if you switch away first.
+- Start Fresh deletes the database the app opened when a custom data path is set.
+- Remote hosts (alpha): a new Codex session shows the agent's reply.
+- Remote hosts (alpha): an answered question or plan card no longer briefly shows "Closed" before its result.
+
+### Removed
+<!-- Removed features go here -->
+
 ## [0.87.2] - 2026-12-22
 
 

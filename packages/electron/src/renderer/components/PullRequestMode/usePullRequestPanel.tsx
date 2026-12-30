@@ -18,13 +18,13 @@ import {
   setPrModeLayoutAtom,
   prListAtom,
   prNavigateRequestAtom,
-  prRemoteAtom,
   type PrFilterChip,
 } from '../../store/atoms/pullRequests';
 import {
   getPullRequestService,
   type PullRequestRow,
 } from '../../services/RendererPullRequestService';
+import { errorNotificationService } from '../../services/ErrorNotificationService';
 import { buildPrUrl } from '@nimbalyst/runtime/plugins/TrackerPlugin/prReferences';
 import { findPrOverlay, planPrReviewOverlayWrite, resolveReviewStatus } from './prOverlay';
 import {
@@ -45,6 +45,10 @@ interface PullRequestPanelOptions {
   workspacePath: string;
   /** The workspace's GitHub remote, or null when it has none. */
   remote: string | null;
+  /** The git remote it was read from, or null when that is not known. */
+  remoteName: string | null;
+  /** The repository that remote belongs to; the workspace root when unset. */
+  repoPath?: string;
   /** Whether the GitHub panel itself is the active content mode. */
   isActive: boolean;
   /** Whether the PR list is the one currently showing in the panel. */
@@ -55,6 +59,8 @@ interface PullRequestPanelOptions {
 export function usePullRequestPanel({
   workspacePath,
   remote,
+  remoteName,
+  repoPath,
   isActive,
   isVisible,
   chatRef,
@@ -63,7 +69,6 @@ export function usePullRequestPanel({
   const setLayout = useSetAtom(setPrModeLayoutAtom);
   const prList = useAtomValue(prListAtom);
   const setWindowMode = useSetAtom(setWindowModeAtom);
-  const remoteInfo = useAtomValue(prRemoteAtom);
   const navigateRequest = useAtomValue(prNavigateRequestAtom);
   const setNavigateRequest = useSetAtom(prNavigateRequestAtom);
   const trackerReferences = usePrTrackerReferences(remote);
@@ -229,15 +234,24 @@ export function usePullRequestPanel({
   // can work the branch with an agent.
   const handleOpenInWorktree = useCallback(async () => {
     if (!selectedPr || !remote) return;
+    let worktree;
     try {
-      // Branch from the repository the panel points at
-      const repoPath = remoteInfo?.workspacePath === workspacePath ? remoteInfo.repoPath : undefined;
-      const worktree = await getPullRequestService().openWorktree(
+      worktree = await getPullRequestService().openWorktree(
         workspacePath,
         remote,
         selectedPr.number,
+        remoteName ?? undefined,
         repoPath,
       );
+    } catch (err) {
+      console.error('[usePullRequestPanel] Failed to open PR worktree', err);
+      errorNotificationService.showError(
+        'Could not open the pull request in a worktree',
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+    try {
       // Reuse the worktree's existing session or spawn one, then select it —
       // selecting by worktree id alone leaves the agent view empty because the
       // selection id must be a session id.
@@ -249,9 +263,13 @@ export function usePullRequestPanel({
       }
       setWindowMode('agent');
     } catch (err) {
-      console.error('[usePullRequestPanel] Failed to open PR worktree', err);
+      console.error('[usePullRequestPanel] Failed to open a session for the PR worktree', err);
+      errorNotificationService.showError(
+        'Could not open the pull request in a worktree',
+        'The worktree is ready, but its session could not be opened. Check the logs for details.',
+      );
     }
-  }, [selectedPr, remote, remoteInfo, workspacePath, setWindowMode, linkSessionsToPrTrackers]);
+  }, [selectedPr, remote, remoteName, repoPath, workspacePath, setWindowMode, linkSessionsToPrTrackers]);
 
   return {
     sidebar: (

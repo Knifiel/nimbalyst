@@ -33,6 +33,7 @@ import { McpAppCard } from '../McpApps/McpAppCard';
 import type { TranscriptFileLocation } from '@nimbalyst/runtime/ui/AgentTranscript/components/MarkdownRenderer';
 import { ClaudeCliTerminalStrip } from './ClaudeCliTerminalStrip';
 import { ClaudeCliNotInstalledNotice } from './ClaudeCliNotInstalledNotice';
+import { AskedByProjectNotice } from './AskedByProjectNotice';
 import { AgyRequiredNotice } from './AgyRequiredNotice';
 import type { HunkSelection, InteractiveWidgetHost, PermissionScope } from '@nimbalyst/runtime/ui/AgentTranscript/components/CustomToolWidgets/InteractiveWidgetHost';
 import { throwUnlessAnswerAccepted } from '@nimbalyst/runtime/ui/AgentTranscript/components/CustomToolWidgets/InteractiveWidgetHost';
@@ -2051,7 +2052,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           numFields: Object.keys(answers).length,
           fieldTypeCounts,
         });
-        refreshPendingPrompts(sessionId);
+        refreshPendingPrompts(sessionId, { promptType: 'request_user_input_request', promptId });
       },
       requestUserInputCancel: async (promptId: string) => {
         throwUnlessAnswerAccepted(await window.electronAPI.invoke('messages:respond-to-prompt', {
@@ -2062,7 +2063,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
           respondedBy: 'desktop' as const,
         }));
         track('request_user_input_cancelled');
-        refreshPendingPrompts(sessionId);
+        refreshPendingPrompts(sessionId, { promptType: 'request_user_input_request', promptId });
       },
 
       // ExitPlanMode operations
@@ -2801,6 +2802,8 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       style={{ display: 'flex', flexDirection: 'column', flex: 1, overflow: 'hidden', minHeight: 0 }}
       data-session-id={sessionId}
     >
+      <AskedByProjectNotice sessionId={sessionId} />
+
       {/* NIM-852: install notice at the top of the transcript when the genuine
           `claude` CLI isn't installed. Shown in every layout (outside the
           collapse gate); the raw-terminal drawer below is replaced with the
@@ -3066,6 +3069,7 @@ const LocalSessionTranscript = forwardRef<SessionTranscriptRef, SessionTranscrip
       <SessionAIInput
         ref={inputRef}
         testId={mode === 'chat' ? 'files-mode-chat-input' : 'agent-mode-chat-input'}
+        analyticsPlacement={mode === 'chat' ? 'files_chat' : 'agent_session'}
         onSend={handleSend}
         onCancel={handleCancel}
         isLoading={isLoading}

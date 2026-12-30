@@ -221,7 +221,7 @@ enum SessionListProjection {
 
     /// Visibility for the projected scope: unarchived sessions in this project.
     private static func visible(_ alias: String) -> String {
-        "\(alias).projectId = :projectId AND \(alias).isArchived = 0"
+        "\(alias).projectId = :projectId AND \(SessionStatusSQL.unarchived(alias))"
     }
 
 
@@ -260,9 +260,7 @@ enum SessionListProjection {
                       AND k.sessionType = 'workstream' THEN 1 ELSE 0 END,
             k.createdAt, k.updatedAt,
             k.isExecuting, k.hasQueuedPrompts,
-            CASE WHEN k.lastMessageAt IS NOT NULL AND k.lastMessageAt > 0
-                      AND (k.lastReadAt IS NULL OR k.lastMessageAt > k.lastReadAt)
-                 THEN 1 ELSE 0 END,
+            CASE WHEN \(SessionStatusSQL.unread("k")) THEN 1 ELSE 0 END,
             k.isPinned,
             CASE WHEN k.phase IN ('implementing', 'validating') THEN 1 ELSE 0 END,
             CASE WHEN k.phase IN ('planning', 'backlog') THEN 1 ELSE 0 END,
@@ -321,7 +319,7 @@ enum SessionListProjection {
             COUNT(*),
             \(statusExpr("isExecuting")),
             \(statusExpr("hasQueuedPrompts")),
-            \(statusExpr("CASE WHEN isExecuting = 1 AND hasQueuedPrompts = 1 THEN 1 ELSE 0 END")),
+            \(statusExpr("CASE WHEN \(SessionStatusSQL.waiting()) THEN 1 ELSE 0 END")),
             \(statusExpr("isUnread")),
             COALESCE(MAX(isPinned), 0),
             COALESCE(MAX(isExecuting OR hasQueuedPrompts OR isPinned), 0),
@@ -457,7 +455,8 @@ enum SessionListProjection {
     static func page(
         _ db: Database,
         filter: SessionListFilter,
-        attentionOnly: Bool,
+        attentionOnly: Bool = false,
+        pinnedOnly: Bool = false,
         after cursor: SessionListCursor?,
         limit: Int
     ) throws -> SessionListPage {
@@ -465,6 +464,10 @@ enum SessionListProjection {
         if let phaseColumn = phaseColumn(filter.phase) { predicates.append("g.\(phaseColumn) = 1") }
         if attentionOnly {
             predicates.append("g.needsAttention = 1")
+        }
+        if pinnedOnly {
+            // `needsAttention` includes any pinned member and is the indexed column.
+            predicates.append("g.needsAttention = 1 AND p.isPinned = 1")
         }
         if cursor != nil {
             predicates.append("(g.orderTimestamp < :cursorTs OR (g.orderTimestamp = :cursorTs AND g.groupKey < :cursorKey))")

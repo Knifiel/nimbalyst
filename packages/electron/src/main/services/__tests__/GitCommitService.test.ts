@@ -194,6 +194,38 @@ describe('GitCommitService', () => {
     }
   });
 
+  // Git exits with 1 for these even though it stages them (#2302).
+  it.each([
+    ['a short selection', 0],
+    ['a selection passed through a pathspec file', 200],
+  ])('commits tracked files below an ignored folder in %s', async (_, extraFiles) => {
+    await initScratchRepo(tmpRoot);
+    await fs.mkdir(path.join(tmpRoot, 'out'));
+    await fs.writeFile(path.join(tmpRoot, 'out', 'changed.txt'), 'original');
+    await fs.writeFile(path.join(tmpRoot, 'out', 'deleted.txt'), 'original');
+    await fs.writeFile(path.join(tmpRoot, '.gitignore'), 'out/\n');
+    await git(['add', '--force', '.'], tmpRoot);
+    await git(['commit', '-qm', 'baseline'], tmpRoot);
+
+    await fs.writeFile(path.join(tmpRoot, 'out', 'changed.txt'), 'latest');
+    await fs.rm(path.join(tmpRoot, 'out', 'deleted.txt'));
+    await fs.writeFile(path.join(tmpRoot, 'out', 'generated.txt'), 'ignored');
+    const added = Array.from({ length: extraFiles + 1 }, (_, index) => `${'x'.repeat(100)}-${index}.txt`);
+    await Promise.all(added.map(name => fs.writeFile(path.join(tmpRoot, name), 'new')));
+    const selected = ['out/changed.txt', 'out/deleted.txt', ...added];
+
+    assertGitSandbox(tmpRoot, testTempRoot);
+    const rejected = await executeGitCommit(tmpRoot, 'includes ignored file', [...selected, 'out/generated.txt']);
+    expect(rejected.success).toBe(false);
+    const result = await executeGitCommit(tmpRoot, 'tracked files', selected);
+    expect(result.success, result.error).toBe(true);
+    const committed = await gitOutput(['diff', '--name-status', '--no-renames', 'HEAD^', 'HEAD'], tmpRoot);
+    expect(committed.trim().split('\n').sort()).toEqual(
+      ['M\tout/changed.txt', 'D\tout/deleted.txt', ...added.map(name => `A\t${name}`)].sort()
+    );
+    expect(await gitOutput(['status', '--porcelain'], tmpRoot)).toBe('');
+  }, 30000);
+
   it('rejects an empty proposal without committing the current index', async () => {
     await initScratchRepo(tmpRoot);
     await fs.writeFile(path.join(tmpRoot, 'already-staged.txt'), 'keep\n', 'utf8');
@@ -306,6 +338,63 @@ describe('GitCommitService', () => {
     expect(cachedUnrelatedDiff).toContain('first staged');
     expect(cachedUnrelatedDiff).not.toContain('unstaged-only');
     expect(workingUnrelatedDiff).toContain('second unstaged-only');
+  });
+
+  it('does not open tracked files the proposal leaves out', async () => {
+    await initScratchRepo(tmpRoot);
+    // Git runs the clean filter on each file whose content it has to look at.
+    const readLog = path.join(tmpRoot, '.git', 'reads.log');
+    await git(['config', 'filter.spy.clean', 'echo %f >> .git/reads.log; cat'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, '.gitattributes'), '*.txt filter=spy\n');
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v1\n');
+    await fs.writeFile(path.join(tmpRoot, 'untouched.txt'), 'same\n');
+    // Older than the index, or git re-reads it to rule out an edit in the same clock tick.
+    const past = new Date('2020-01-01T00:00:00Z');
+    await fs.utimes(path.join(tmpRoot, 'untouched.txt'), past, past);
+    await git(['add', '.'], tmpRoot);
+    await git(['commit', '-q', '-m', 'baseline'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v2, longer\n');
+    await fs.rm(readLog, { force: true });
+
+    const result = await executeGitCommit(tmpRoot, 'commit one file', ['selected.txt']);
+
+    expect(result.success, result.error).toBe(true);
+    const reads = await fs.readFile(readLog, 'utf8');
+    expect(reads).toContain('selected.txt');
+    expect(reads).not.toContain('untouched.txt');
+    expect(await gitOutput(['show', 'HEAD:untouched.txt'], tmpRoot)).toBe('same\n');
+  });
+
+  it.each(['--assume-unchanged', '--skip-worktree'])('commits a selected file that the real index marks %s', async (mark) => {
+    await initScratchRepo(tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v1\n');
+    await fs.writeFile(path.join(tmpRoot, 'untouched.txt'), 'same\n');
+    await git(['add', '.'], tmpRoot);
+    await git(['commit', '-q', '-m', 'baseline'], tmpRoot);
+    await git(['update-index', mark, 'selected.txt'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v2, longer\n');
+
+    const result = await executeGitCommit(tmpRoot, 'commit one file', ['selected.txt']);
+
+    expect(result.success, result.error).toBe(true);
+    expect(await gitOutput(['show', 'HEAD:selected.txt'], tmpRoot)).toBe('v2, longer\n');
+    expect(await gitOutput(['ls-tree', '--name-only', 'HEAD'], tmpRoot)).toBe('selected.txt\nuntouched.txt\n');
+  });
+
+  it('still commits HEAD plus the selection when there is no real index to start from', async () => {
+    await initScratchRepo(tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v1\n');
+    await fs.writeFile(path.join(tmpRoot, 'untouched.txt'), 'same\n');
+    await git(['add', '.'], tmpRoot);
+    await git(['commit', '-q', '-m', 'baseline'], tmpRoot);
+    await fs.writeFile(path.join(tmpRoot, 'selected.txt'), 'v2, longer\n');
+    await fs.rm(path.join(tmpRoot, '.git', 'index'));
+
+    const result = await executeGitCommit(tmpRoot, 'commit one file', ['selected.txt']);
+
+    expect(result.success, result.error).toBe(true);
+    expect(await gitOutput(['show', '--name-only', '--format=', 'HEAD'], tmpRoot)).toBe('selected.txt\n');
+    expect(await gitOutput(['ls-tree', '--name-only', 'HEAD'], tmpRoot)).toBe('selected.txt\nuntouched.txt\n');
   });
 
   it('commits an absolute path in the selected linked worktree, not its parent checkout', async () => {

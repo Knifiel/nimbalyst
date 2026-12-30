@@ -12,13 +12,16 @@ import {
   getGitCommitProposalResponseChannel,
   resolveGitCommitProposalPromptId,
 } from "../services/ai/gitCommitProposalPromptUtils";
+import { closeOrphanedHostConfirmation } from "../services/ai/hostConfirmationRows";
 import { setSessionPendingPrompt } from "../services/ai/pendingPromptPersistence";
 import { deliverCodexQuestionAnswer } from "../services/ai/codexQuestionDelivery";
 import { isInteractivePromptClosed } from "../services/ai/questionTerminalResultLookup";
 import { settleOrphanedRequestUserInput } from "../services/ai/requestUserInputOrphanedAnswer";
 import {
+  getKnownInteractivePromptIds,
   getRequestUserInputFallbackResponseChannel,
   getRequestUserInputResponseChannel,
+  isFormAnswered,
   sessionFallbackMayCarryAnswer,
 } from "../mcp/tools/interactivePromptFallback";
 
@@ -73,6 +76,13 @@ export function registerSessionPromptResponseHandler(): void {
           (await isInteractivePromptClosed(sessionId, promptId))
         ) {
           return { success: false, alreadyAnswered: true, error: "This form is already closed." };
+        }
+        // A yes to a host confirmation only counts while its call is waiting.
+        if (promptType === "request_user_input_request") {
+          const orphaned = await closeOrphanedHostConfirmation(sessionId, promptId);
+          if (orphaned) {
+            return response.cancelled === true ? { success: true } : { success: false, error: orphaned.message };
+          }
         }
         const { database } = await import("../database/PGLiteDatabaseWorker");
         const timestamp = Date.now();
@@ -289,6 +299,14 @@ export function registerSessionPromptResponseHandler(): void {
             canonicalPromptId,
           ];
           let notifiedWaiter = false;
+          // Read before looking for a waiter: polling could settle the form
+          // during any await between here and the choice of a channel.
+          // A failed read must not keep the answer from a form that is listening.
+          let sessionReadError: unknown;
+          const formSession = await AISessionsRepository.get(sessionId).catch((error) => {
+            sessionReadError = error;
+            return null;
+          });
 
           for (const waiterPromptId of waiterPromptIds) {
             const channel = getRequestUserInputResponseChannel(
@@ -298,6 +316,7 @@ export function registerSessionPromptResponseHandler(): void {
             if (ipcMain.listenerCount(channel) > 0) {
               notifiedWaiter = true;
               ipcMain.emit(channel, null, {
+                promptId: canonicalPromptId,
                 answers: response.answers,
                 cancelled: response.cancelled === true,
                 respondedBy,
@@ -305,11 +324,19 @@ export function registerSessionPromptResponseHandler(): void {
             }
           }
 
+          // Polling or the mobile app can deliver an answer before we get here.
+          if (isFormAnswered(sessionId, waiterPromptIds)) notifiedWaiter = true;
+          if (!notifiedWaiter && sessionReadError) throw sessionReadError;
+
           const fallbackChannel =
             getRequestUserInputFallbackResponseChannel(sessionId);
-          const formSession = await AISessionsRepository.get(sessionId);
+          // This card had its own waiter and it is gone, so whoever listens on
+          // the fallback is a different form and would only drop the answer.
+          const knownPromptIds = getKnownInteractivePromptIds(sessionId);
+          const ownWaiterEnded = waiterPromptIds.some((id) => knownPromptIds.has(id));
           if (
             !notifiedWaiter &&
+            !ownWaiterEnded &&
             sessionFallbackMayCarryAnswer(formSession?.provider, canonicalPromptId) &&
             ipcMain.listenerCount(fallbackChannel) > 0
           ) {
@@ -345,7 +372,6 @@ export function registerSessionPromptResponseHandler(): void {
             sessionId,
             promptId: canonicalPromptId,
           });
-          TrayManager.getInstance().onPromptResolved(sessionId);
         }
 
         // For git_commit_proposal, emit to the session-scoped MCP waiter channel
@@ -395,7 +421,12 @@ export function registerSessionPromptResponseHandler(): void {
         // session as idle. The runtime atom clear paths in
         // sessionStateListeners are still in place; this is the durable
         // backstop that survives renderer reloads and reaches mobile.
-        void setSessionPendingPrompt(sessionId, false);
+        // This also clears the tray. A sibling form may still be waiting, or
+        // an async fallback may not have settled yet. The last waiter clears
+        // both indicators itself when it settles.
+        if (promptType !== "request_user_input_request" || !hasLiveInteractivePrompt(sessionId)) {
+          void setSessionPendingPrompt(sessionId, false);
+        }
 
         return { success: true, responseContent };
       } catch (error) {

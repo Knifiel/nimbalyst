@@ -201,7 +201,7 @@ import { onWorkspaceUsageChanged } from './file/GitWatcherLifecycle';
 // MCP consolidation Phase 7: sessionContextServer / settingsServer no longer run
 // as standalone HTTP servers; their tool dispatch + schemas are imported by the
 // unified httpServer instead. Nothing to start/shutdown from here.
-import { generateMcpAuthToken, getMcpAuthToken } from './mcp/mcpAuth';
+import { generateMcpAuthToken, getMcpAuthToken, mintMcpToken } from './mcp/mcpAuth';
 import { configureMcpRemoteGatewayEndpoint } from './services/mcpOAuth';
 import {
   registerNimAssetSchemeAsPrivileged,
@@ -209,6 +209,7 @@ import {
   addNimAssetRoot,
   removeNimAssetRoot,
 } from './protocols/nimAssetProtocol';
+import { registerEmbedPlayerReferrer } from './protocols/embedPlayerReferrer';
 import {
   registerNimPreviewSchemeAsPrivileged,
   registerNimPreviewProtocolHandler,
@@ -231,6 +232,7 @@ import { recoverPendingSubmissionsOnBoot } from './services/ai/pendingSubmission
 import { takeLateAnswersForRunningTurn } from './services/ai/requestUserInputOrphanedAnswer';
 import { ExtensionDevService } from './services/ExtensionDevService';
 import { MetaAgentService } from './services/MetaAgentService';
+import { startProjectAskService } from './services/projectAsk/startProjectAskService';
 import { notificationService } from './services/NotificationService';
 // SuperLoopProgressService import removed - server disabled (leaking into non-super-loop sessions)
 import { registerMockupHandlers } from './ipc/MockupHandlers';
@@ -299,6 +301,8 @@ import { reconcileRecoveryOnStartup } from './database/recovery';
 import { resolveDatabaseUserDataPath } from './database/userDataPath';
 import { resolveTrackerDeepLinkId } from './services/tracker/resolveTrackerDeepLinkId';
 import { AnalyticsService } from "./services/analytics/AnalyticsService.ts";
+import { trackMainProcessError } from "./services/analytics/failureTelemetry";
+import { setUncaughtErrorReporter } from "./uncaughtException";
 import { registerAnalyticsHandlers } from "./ipc/AnalyticsHandlers.ts";
 import { registerFeatureUsageHandlers } from "./ipc/FeatureUsageHandlers.ts";
 import { FeatureUsageService, FEATURES } from "./services/FeatureUsageService.ts";
@@ -476,6 +480,7 @@ const appStartTime = Date.now();
 // Single instance lock removed - allow multiple instances to run
 
 const analytics = AnalyticsService.getInstance();
+setUncaughtErrorReporter(trackMainProcessError);
 
 /**
  * Check for pending restart continuations and queue continuation prompts.
@@ -1651,6 +1656,7 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     // Issue #146: wire up the `nim-asset://` request handler. Workspaces are
     // added to its allowlist below, as windows register their workspace path.
     registerNimAssetProtocolHandler();
+    registerEmbedPlayerReferrer();
 
     // `nim-preview://` serves HTML/CSS/JS assets from active workspaces to the
     // BrowserSessionService's WebContentsView. Workspaces are added to the
@@ -1697,8 +1703,8 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
 
     logger.main.info('App ready');
 
-    // Start async PATH detection early (doesn't block startup)
-    initEnhancedPath().catch(err => {
+    // Start async PATH detection early. Only Windows waits for it, below.
+    const pathReady = initEnhancedPath().catch(err => {
         logger.main.warn('Failed to initialize enhanced PATH:', err);
     });
 
@@ -1778,6 +1784,10 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     // Set dock icon for macOS. Shared with TrayPanelWindow, which has to
     // re-apply it after setting the activation policy.
     applyDockIcon();
+
+    // Let registry reads overlap database startup, but don't start Windows
+    // tool discovery with an incomplete PATH on the first launch.
+    if (process.platform === 'win32') await pathReady;
 
     // Register all IPC handlers
     markStart('ipc-handlers');
@@ -2743,6 +2753,8 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
       logger.main.error('[Main] Boot sweep failed:', sweepErr);
     }
 
+    // Queue recovery must have the delegation policy before inspecting pending tasks.
+    startProjectAskService(aiService);
     await recoverPendingSubmissionsOnBoot(getPendingSubmissionStore());
 
     // Check for pending restart continuations and queue continuation prompts
@@ -2792,13 +2804,13 @@ app.whenReady().then(ownerOnly('app initialisation', async () => {
     // Start MCP SSE server
     markStart('mcp-servers');
 
-    // Generate the per-launch bearer token before any MCP server starts.
-    // The same token is shared across all five internal MCP servers (they all
-    // run in this process). It is held in memory only -- never persisted.
+    // Generate the per-launch token before any MCP server starts. It is shared
+    // by the internal MCP servers (they all run in this process). Agents get
+    // tokens made from it that name their session, never the token itself.
     // Issue #146: required so a malicious page in the user's browser can't
     // invoke MCP tools against the localhost ports.
     const mcpAuthToken = generateMcpAuthToken();
-    configureMcpServers({ mcpAuthToken });
+    configureMcpServers({ mintMcpToken });
 
     // Test-only IPC handler: lets E2E tests verify the bearer token is
     // enforced by the MCP servers. Mirrors the pattern used for

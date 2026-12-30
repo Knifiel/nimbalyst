@@ -18,7 +18,7 @@ import {
 } from '../store/atoms/openProjects';
 import { prRemoteAtom } from '../store/atoms/pullRequests';
 import { developerModeAtom } from '../store/atoms/appSettings';
-import { sessionLaunchPopupRequestAtom, trackerQuickCreateRequestAtom } from '../store/atoms/appCommands';
+import { newWorktreeRequestAtom, sessionLaunchPopupRequestAtom, trackerQuickCreateRequestAtom } from '../store/atoms/appCommands';
 import { titleBarCreateMenusAtom, type TitleBarCreateMenuItem } from '../store/atoms/titleBarCreate';
 import { shortcutDigit } from '../../shared/shortcutRegistry';
 import { isShortcut } from '../keyboard/isShortcut';
@@ -128,9 +128,10 @@ export function isRichTextEditingTarget(target: EventTarget | null): boolean {
  * True when the keystroke landed inside a surface that claims `chord` for
  * itself with `data-claims-shortcuts="mod+k mod+b"` (the CSV grid uses Cmd+K
  * for links and Cmd+B for bold; the drawing editor uses Cmd+D to duplicate,
- * #1677). Opt-in per element; nothing else changes.
+ * #1677; the message box uses Escape to stop a running reply, #2319). Opt-in
+ * per element; nothing else changes.
  */
-export function isShortcutClaimedByTarget(target: EventTarget | null, chord: 'mod+k' | 'mod+b' | 'mod+d'): boolean {
+export function isShortcutClaimedByTarget(target: EventTarget | null, chord: 'mod+k' | 'mod+b' | 'mod+d' | 'escape'): boolean {
   if (!(target instanceof Element)) return false;
   return target.closest(`[data-claims-shortcuts~="${chord}"]`) !== null;
 }
@@ -169,6 +170,25 @@ export function useKeyboardShortcuts({
     openPendingDialog();
     return store.sub(titleBarCreateMenusAtom, openPendingDialog);
   }, [activeMode]);
+
+  const openNewWorktreeDialogRef = useRef(() => {});
+  openNewWorktreeDialogRef.current = () => {
+    if (isFullscreenPanelActive) exitFullscreenPanel();
+
+    const worktreeItem = activeMode === 'agent' ? findNewWorktreeMenuItem() : undefined;
+    if (worktreeItem) {
+      if (!worktreeItem.disabled) worktreeItem.onSelect();
+    } else {
+      pendingWorktreeDialogRef.current = true;
+      setActiveMode('agent');
+    }
+  };
+
+  // The command palette asks for the same dialog.
+  useEffect(() => {
+    if (!workspaceMode) return;
+    return store.sub(newWorktreeRequestAtom, () => openNewWorktreeDialogRef.current());
+  }, [workspaceMode]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent): void => {
@@ -360,15 +380,7 @@ export function useKeyboardShortcuts({
         e.preventDefault();
         e.stopPropagation();
 
-        if (isFullscreenPanelActive) exitFullscreenPanel();
-
-        const worktreeItem = activeMode === 'agent' ? findNewWorktreeMenuItem() : undefined;
-        if (worktreeItem) {
-          if (!worktreeItem.disabled) worktreeItem.onSelect();
-        } else {
-          pendingWorktreeDialogRef.current = true;
-          setActiveMode('agent');
-        }
+        openNewWorktreeDialogRef.current();
       }
 
       // Multi-project rail shortcuts (only when rail is enabled).

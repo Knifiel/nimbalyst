@@ -6,7 +6,7 @@ import { codexQuestionTurns } from './codexQuestionTurns';
 import { supersedeOpenQuestions } from './supersedeOpenQuestions';
 import { beginTurnSetup, cancelTurnSetup, TurnSetupCancelledError } from './turnSetupStages';
 import { sessionStopGeneration, stoppedSince } from './sessionStopGeneration';
-import { canDispatchIntoDrain } from './drainFollowUp';
+import { canDispatchIntoDrain, isLeadTurnPending } from './drainFollowUp';
 import { publishTurnNotExecuting } from './turnExecutingSync';
 import { cancelUsageLimitResume, maybeScheduleUsageLimitResume } from './usageLimitAutoResume';
 /**
@@ -128,7 +128,6 @@ import {
   bucketResponseTime,
   bucketChunkCount,
   bucketContentLength,
-  categorizeAIError,
   attachMentionedFiles,
   tagFileBeforeEdit,
   detectConfiguredAIProvider,
@@ -141,6 +140,8 @@ import { installScopedProviderListener } from './providerListenerRegistry';
 import { shouldSettleUnterminatedTurn } from './sessionSettlePolicy';
 import { captureTutorialMilestone } from '../tutorial/tutorialAnalytics';
 import { trackSendBlocked } from '../analytics/sendWallAnalytics';
+import { trackMcpServerStartFailed, trackProviderStartFailed } from '../analytics/failureTelemetry';
+import { classifyFailure } from '../../../shared/analytics/failureCause';
 import { addNimAssetRoot } from '../../protocols/nimAssetProtocol';
 import { registerSessionWorktreeAssetRoot } from '../../protocols/nimAssetWorktreeRoots';
 import type Store from 'electron-store';
@@ -273,6 +274,22 @@ function extractApplyPatchEntryType(args: any, filePath: string): string | null 
   if (!entry || typeof entry !== 'object') return null;
   const type = (entry as { type?: unknown }).type;
   return typeof type === 'string' ? type : null;
+}
+
+/**
+ * The tool name and arguments of a call, with every shell call reported as
+ * `Bash` and its command unwrapped. Codex emits a shell call with the raw
+ * command as the tool name (e.g. "/bin/zsh -lc ls") and no arguments.
+ */
+function normalizeShellToolCall(toolCall: { name: string; arguments?: any }): { name: string; args: any } {
+  const { name, arguments: args } = toolCall;
+  if (name === 'command_execution' && typeof args?.command === 'string') {
+    return { name: 'Bash', args };
+  }
+  if (/^\/(?:bin|usr\/bin)\//.test(name) || /\/(?:bash|zsh|sh)\b/.test(name) || /(?:powershell|pwsh|cmd)(?:\.exe)?\b/i.test(name)) {
+    return { name: 'Bash', args: { command: unwrapShellCommand(name) } };
+  }
+  return { name, args };
 }
 
 // Notification listeners outlive the local `session` reference loaded at the top
@@ -889,6 +906,8 @@ export class MessageStreamingHandler {
           console.error('[CLAUDE-CODE-SERVICE] Init config was:', reinitConfig);
         }
 
+        trackProviderStartFailed(session.provider, 'initialize', initError);
+
         // Add provider initialization error as an assistant message in the conversation
         // This provides better UX than showing a generic "Failed to load session" error
         const errorMessage: Message = {
@@ -1061,10 +1080,14 @@ export class MessageStreamingHandler {
     const onMcpServerStatusChanged = (data: {
       sessionId?: string;
       servers?: unknown[];
+      changes?: Array<{ name: string; status: string; scope?: string; error?: string }>;
       lastCheckedAt?: number | null;
       configuredNames?: string[] | null;
       withheldNames?: string[] | null;
     }) => {
+      for (const server of data?.changes ?? []) {
+        if (server.status === 'failed') trackMcpServerStartFailed(session.provider, server);
+      }
       const mcpSessionId = data?.sessionId || session.id;
       safeSend(event, 'ai:mcp-status:changed', {
         ...buildMcpSessionStatusSnapshot({
@@ -1448,6 +1471,32 @@ export class MessageStreamingHandler {
       } catch (gitActivityError) {
         logger.main.error('[AIService] Failed to record agent Git activity:', gitActivityError);
       }
+    };
+
+    // A worktree a command created is adopted when its result arrives, which can
+    // be after a later call or file edit moved the session. Each call is numbered
+    // so that such a result does not move it back.
+    let worktreeSequence = 0;
+    let worktreeSelectedAt = 0;
+    const shellCallSequence = new WeakMap<object, number>();
+    const selectWorktree = async (worktreePath: string, sequence: number): Promise<void> => {
+      try {
+        await this.svc.adoptWorktreeForSession(session, worktreePath, event);
+      } finally {
+        // Adoption saves the selection before it attaches the watcher, so it can
+        // fail with the session already moved. One that failed earlier selected
+        // nothing and must not hold back an older result.
+        if (session.worktreePath === worktreePath) worktreeSelectedAt = sequence;
+      }
+      effectiveWorkspacePath = session.worktreePath || effectiveWorkspacePath;
+      permissionsPath = session.worktreeProjectPath || permissionsPath;
+    };
+    // Moves the session to the existing worktree a shell command names, if any.
+    const adoptWorktreeFromShellCall = async (toolCall: { name: string; arguments?: any }, sequence: number): Promise<void> => {
+      const { name, args } = normalizeShellToolCall(toolCall);
+      if (name !== 'Bash' || typeof args?.command !== 'string') return;
+      const inferredWorktreePath = this.svc.inferWorktreePathFromCommand(args.command, workspacePath);
+      if (inferredWorktreePath) await selectWorktree(inferredWorktreePath, sequence);
     };
 
     // The turn is in flight from here. The tray's ambient surfaces call a
@@ -1850,9 +1899,7 @@ export class MessageStreamingHandler {
                   : path.resolve(effectiveWorkspacePath, entry.path);
                 const inferredWorktreePath = this.svc.inferWorktreePathFromFilePath(workspacePath, absPath);
                 if (inferredWorktreePath) {
-                  await this.svc.adoptWorktreeForSession(session, inferredWorktreePath, event);
-                  effectiveWorkspacePath = session.worktreePath || effectiveWorkspacePath;
-                  permissionsPath = session.worktreeProjectPath || permissionsPath;
+                  await selectWorktree(inferredWorktreePath, ++worktreeSequence);
                   break;
                 }
               }
@@ -2003,27 +2050,13 @@ export class MessageStreamingHandler {
                   // Get window from event sender to enable file watcher attachment
                   const window = BrowserWindow.fromWebContents(event.sender);
 
-                  // Normalize Codex command_execution tool names to 'Bash' so the
-                  // tracker's existing shell-command file extraction logic applies.
-                  // Codex emits these with the raw command as the tool name (e.g. "/bin/zsh -lc ls").
-                  // Unwrap the shell wrapper to get the inner command for file path extraction.
-                  let trackToolName = chunk.toolCall.name;
-                  let trackArgs = chunk.toolCall.arguments;
-                  if (trackToolName === 'command_execution' && typeof trackArgs?.command === 'string') {
-                    trackToolName = 'Bash';
-                  } else if (/^\/(?:bin|usr\/bin)\//.test(trackToolName) || /\/(?:bash|zsh|sh)\b/.test(trackToolName) || /(?:powershell|pwsh|cmd)(?:\.exe)?\b/i.test(trackToolName)) {
-                    trackArgs = { command: unwrapShellCommand(trackToolName) };
-                    trackToolName = 'Bash';
-                  }
+                  // Normalized so the tracker's existing shell-command file
+                  // extraction logic applies to every provider's shell calls.
+                  const { name: trackToolName, args: trackArgs } = normalizeShellToolCall(chunk.toolCall);
 
-                  if (trackToolName === 'Bash' && typeof trackArgs?.command === 'string') {
-                    const inferredWorktreePath = this.svc.inferWorktreePathFromCommand(trackArgs.command, workspacePath);
-                    if (inferredWorktreePath) {
-                      await this.svc.adoptWorktreeForSession(session, inferredWorktreePath, event);
-                      effectiveWorkspacePath = session.worktreePath || effectiveWorkspacePath;
-                      permissionsPath = session.worktreeProjectPath || permissionsPath;
-                    }
-                  }
+                  const sequence = ++worktreeSequence;
+                  shellCallSequence.set(chunk.toolCall, sequence);
+                  await adoptWorktreeFromShellCall(chunk.toolCall, sequence);
 
                   // Codex reuses raw item IDs (e.g. `item_0`) across turns, so we
                   // never persist them as toolUseId directly. The provider stamps
@@ -2342,13 +2375,28 @@ export class MessageStreamingHandler {
             break;
 
           // A tool call this turn already saw as `tool_call` has finished. It is
-          // a completion signal, not a second call -- the only thing that acts on
-          // it is the Git journal, whose entry would otherwise show as running
-          // for the rest of the turn and then settle as `interrupted` even when
-          // the command succeeded.
-          case 'tool_result':
+          // a completion signal, not a second call. Two things act on it: worktree
+          // adoption, because a worktree the command created exists only now, and
+          // the Git journal, whose entry would otherwise show as running for the
+          // rest of the turn and then settle as `interrupted` even when the
+          // command succeeded.
+          case 'tool_result': {
+            // Only when neither this call nor a later one has selected a worktree.
+            const sequence = (chunk.toolCall && shellCallSequence.get(chunk.toolCall)) ?? 0;
+            if (
+              chunk.toolCall
+              && !(chunk.toolCall as { isError?: boolean }).isError
+              && sequence > worktreeSelectedAt
+            ) {
+              try {
+                await adoptWorktreeFromShellCall(chunk.toolCall, sequence);
+              } catch (adoptError) {
+                logger.ai.error('[AIService] Failed to adopt a worktree after a command finished', adoptError);
+              }
+            }
             await recordGitActivity(chunk.toolCall, effectiveWorkspacePath);
             break;
+          }
 
           case 'tool_error':
             if (chunk.toolError) {
@@ -2452,6 +2500,8 @@ export class MessageStreamingHandler {
             }
             console.error(`${logPrefix} Provider error:`, chunk.error || 'Unknown error');
 
+            const failure = classifyFailure(chunk.error, chunk);
+
             // Track stream interruption due to error. errorCategory lets us
             // split resume_mismatch / stream_closed / auth / ... instead of
             // lumping every Claude Code failure into a single bucket.
@@ -2459,7 +2509,10 @@ export class MessageStreamingHandler {
               provider: session.provider,
               chunksReceived: chunkCount,
               reason: 'error',
-              errorCategory: categorizeAIError(chunk.error),
+              errorCategory: failure.cause,
+              ...(failure.httpStatus !== undefined && { httpStatus: failure.httpStatus }),
+              // An error after text is often a turn that still answered.
+              hadOutput: textChunks > 0,
             });
 
             // Detect Bedrock tool search error even if runtime didn't flag it
@@ -3061,9 +3114,12 @@ export class MessageStreamingHandler {
 
       // Clear executing and pending prompt flags for mobile sync
       // A follow-up that adopted this turn's live query during the prompt-suggestion wait is already
-      // running; don't mark it idle.
+      // running; don't mark it idle. When the end was deferred instead, a wake turn (background-task
+      // results, a teammate message) may already have taken over: its start was published before this.
       const liveState = endedSessionAtComplete ? stateManager.getSessionState(session.id) : undefined;
-      const followUpRunning = !!liveState && (liveState.status === 'running' || liveState.isStreaming);
+      const followUpRunning = endedSessionAtComplete
+        ? !!liveState && (liveState.status === 'running' || liveState.isStreaming)
+        : isLeadTurnPending(session.id);
       if (syncProvider && !this.svc.sessionsProcessingQueue.has(session.id) && !followUpRunning) {
         await publishTurnNotExecuting(syncProvider, session.id);
       }
@@ -3098,9 +3154,11 @@ export class MessageStreamingHandler {
 
       // Track AI request failure (only if we have session info)
       if (session) {
+        const failure = classifyFailure(error);
         this.svc.analytics.sendEvent('ai_request_failed', {
           provider: session.provider,
-          errorType: categorizeAIError(error),
+          errorType: failure.cause,
+          ...(failure.httpStatus !== undefined && { httpStatus: failure.httpStatus }),
           retryAttempt: 0  // We don't currently track retry attempts
         });
 
