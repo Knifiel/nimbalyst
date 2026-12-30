@@ -5,7 +5,7 @@
 
 import * as path from "path";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
-import { sameWorkspaceIdentity } from "../utils/workspaceIdentity";
+import { belongToSameProject } from "../utils/workspaceIdentity";
 import type { McpPrincipal } from "./mcpAuth";
 
 export type McpConnectionIdentity =
@@ -23,7 +23,7 @@ export async function identifyMcpConnection(
   if (
     claimed.workspacePath &&
     principal.workspacePath &&
-    !sameWorkspaceIdentity(principal.workspacePath, claimed.workspacePath)
+    !belongToSameProject(principal.workspacePath, claimed.workspacePath)
   ) {
     return refuse("This token belongs to a different project");
   }
@@ -39,7 +39,7 @@ export async function identifyMcpConnection(
 
   if (claimed.sessionId) {
     const session = await AISessionsRepository.get(claimed.sessionId);
-    if (session?.workspacePath && !sameWorkspaceIdentity(session.workspacePath, principal.workspacePath)) {
+    if (session?.workspacePath && !belongToSameProject(session.workspacePath, principal.workspacePath)) {
       return refuse("That session belongs to a different project");
     }
   }
@@ -75,7 +75,7 @@ export async function identifyPermissionRequest(
 function isInsideProject(directory: string, project: string): boolean {
   if (!path.isAbsolute(directory)) return false;
   for (let dir = path.normalize(directory); ; dir = path.dirname(dir)) {
-    if (sameWorkspaceIdentity(dir, project)) return true;
+    if (belongToSameProject(dir, project)) return true;
     if (dir === path.dirname(dir)) return false;
   }
 }

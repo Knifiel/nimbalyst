@@ -241,6 +241,91 @@ describe('/permission', () => {
   });
 });
 
+// Such a worktree belongs to the project it sits beside, but its git metadata
+// names the clone, which is a project of its own when opened separately.
+describe('the worktree of a clone inside the project', () => {
+  let root = '';
+  const at = (...segments: string[]) => path.join(root, ...segments);
+  /** Verified git metadata for `worktree`, a linked worktree of `repo`. */
+  const link = (repo: string, worktree: string) => {
+    const registration = path.join(repo, '.git', 'worktrees', path.basename(worktree));
+    fs.mkdirSync(registration, { recursive: true });
+    fs.mkdirSync(worktree, { recursive: true });
+    fs.writeFileSync(path.join(worktree, '.git'), `gitdir: ${registration}\n`);
+    fs.writeFileSync(path.join(registration, 'gitdir'), `${path.join(worktree, '.git')}\n`);
+  };
+  const shared = (workspacePath: string) => mintMcpToken({ sessionId: 'mine', workspacePath, sharedRegistration: true })!;
+  const connect = async (token: string, params: Record<string, string>) => (await send(token, mcp(params), { body: initialize })).status;
+
+  beforeAll(() => {
+    root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-clone-')));
+    for (const repo of ['work', 'work/api', 'work/web', 'other', 'other/lib', 'outsider']) fs.mkdirSync(at(repo, '.git'), { recursive: true });
+    link(at('work', 'api'), at('work_worktrees', 'fix'));
+    link(at('work', 'web'), at('work_worktrees', 'web-fix'));
+    link(at('other', 'lib'), at('other_worktrees', 'lib-fix'));
+    // Neither of these belongs to the project, whatever folder they sit in.
+    link(at('outsider'), at('work_worktrees', 'borrowed'));
+    fs.mkdirSync(at('work_worktrees', 'plain'));
+  });
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+  beforeEach(() => {
+    h.sessions.mine.workspacePath = at('work');
+    h.sessions.theirs.workspacePath = at('other');
+  });
+
+  it('reaches every server of the config OpenCode gets there', async () => {
+    const service = new McpConfigService({
+      mcpServerPort: port, extensionDevServerPort: devPort, mintMcpToken,
+      mcpConfigLoader: null, claudeSettingsEnvLoader: null, shellEnvironmentLoader: null,
+    } satisfies McpConfigServiceDeps);
+    const config = await service.getMcpServersConfig({ sessionId: 'mine', workspacePath: at('work_worktrees', 'fix'), sharedRegistration: true });
+    const answers = await Promise.all(Object.entries(config).map(async ([name, server]) =>
+      [name, (await send(server.headers.Authorization.slice('Bearer '.length), server.url, { body: initialize })).status]));
+    expect(answers.length).toBeGreaterThan(2);
+    expect(answers.filter(([, status]) => status !== 200)).toEqual([]);
+  });
+
+  it('is the project whichever of the two the token names, and so is another clone\'s worktree', async () => {
+    const [project, fix, webFix] = [at('work'), at('work_worktrees', 'fix'), at('work_worktrees', 'web-fix')];
+    for (const [token, url] of [[project, fix], [fix, project], [fix, webFix]]) {
+      expect(await connect(sessionToken('mine', token), { workspacePath: url }), `${token} at ${url}`).toBe(200);
+    }
+  });
+
+  it('is refused to another project, and takes no other session', async () => {
+    const [fix, other] = [at('work_worktrees', 'fix'), at('other')];
+    expect(await connect(sessionToken('theirs', other), { workspacePath: fix })).toBe(403);
+    expect(await connect(shared(other), { workspacePath: other, sessionId: 'mine' })).toBe(403);
+    expect(await connect(shared(at('other_worktrees', 'lib-fix')), { sessionId: 'mine' })).toBe(403);
+    expect(await connect(shared(fix), { workspacePath: fix, sessionId: 'theirs' })).toBe(403);
+  });
+
+  it('does not make the clone, or a folder that only sits there, the project', async () => {
+    for (const workspacePath of [at('work', 'api'), at('work_worktrees', 'borrowed'), at('work_worktrees', 'plain')]) {
+      expect(await connect(shared(workspacePath), { workspacePath, sessionId: 'mine' }), workspacePath).toBe(403);
+      expect(await connect(sessionToken('mine', at('work')), { workspacePath }), workspacePath).toBe(403);
+    }
+  });
+
+  it('keeps its own directory on a permission request, and an unrelated one is still replaced', async () => {
+    const project = at('work');
+    const fix = at('work_worktrees', 'fix');
+    const asked = async (token: string, cwd: string) => {
+      h.permission.mockClear();
+      expect((await send(token, `http://127.0.0.1:${port}/permission`, { body: { toolName: 'Bash', sessionId: 'mine', cwd } })).status).toBe(200);
+      return h.permission.mock.calls[0][2];
+    };
+    for (const token of [sessionToken('mine', project), shared(project)]) {
+      for (const cwd of [fix, path.join(fix, 'src')]) expect(await asked(token, cwd)).toBe(cwd);
+      for (const cwd of [at('other'), at('other_worktrees', 'lib-fix'), at('work_worktrees', 'borrowed'), at('work_worktrees', 'plain')]) {
+        expect(await asked(token, cwd), cwd).toBe(project);
+      }
+    }
+    // The clone opened as its own project still owns its worktree.
+    expect(await asked(sessionToken('mine', at('work', 'api')), fix)).toBe(fix);
+  });
+});
+
 it('no config handed to a session-bound agent carries the launch token', async () => {
   const service = new McpConfigService({
     mcpServerPort: port, extensionDevServerPort: devPort, mintMcpToken,

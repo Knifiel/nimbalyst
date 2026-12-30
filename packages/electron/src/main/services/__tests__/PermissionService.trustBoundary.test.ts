@@ -28,6 +28,7 @@ vi.mock('../../utils/store', () => ({
 
 import { PermissionService } from '../PermissionService';
 import { clearWorktreeIdentityCache } from '../../utils/workspaceDetection';
+import { identifyPermissionRequest } from '../../mcp/mcpConnectionIdentity';
 
 describe('PermissionService trust boundary (nested projects vs subfolders)', () => {
   let tmpRoot: string;
@@ -192,6 +193,24 @@ describe('PermissionService trust for a nested clone\'s worktree', () => {
     expect(store.get(project)?.permissionMode).toBe('ask');
     expect(store.has(clone)).toBe(false);
   });
+
+  // The CLI hook reports the worktree as its directory; an SDK session looks it up itself.
+  it.each([['ask', 'bypass-all'], ['bypass-all', 'ask'], [null, 'bypass-all']] as const)(
+    'answers a CLI hook as it answers an SDK session: clone %s, project %s',
+    async (cloneMode, projectMode) => {
+      const worktree = path.join(tmpRoot, 'work_worktrees', 'fix');
+      linkWorktree(clone, worktree);
+      store.set(project, { permissionMode: projectMode });
+      if (cloneMode) store.set(clone, { permissionMode: cloneMode });
+
+      const asked = await identifyPermissionRequest(
+        { kind: 'session', sessionId: 'cli', workspacePath: project },
+        { sessionId: 'cli', cwd: worktree },
+      );
+      expect([service.getPermissionMode(asked!.cwd!), service.getPermissionMode(worktree)])
+        .toEqual([cloneMode ?? projectMode, cloneMode ?? projectMode]);
+    },
+  );
 
   it('still asks for the clone opened on its own, or its worktree anywhere else', () => {
     const elsewhere = path.join(tmpRoot, 'api_worktrees', 'fix');
