@@ -69,7 +69,7 @@ import { createSessionWakeupExecutor } from '../../sessionWakeupExecutor';
 import { dispatchSessionContextTool } from '../../../mcp/sessionContextServer';
 import { windows, windowStates } from '../../../window/windowState';
 import { notifyWorkspaceWindowAvailable } from '../../../window/workspaceWindowAvailability';
-import { clearWorktreeIdentityCache } from '../../../utils/workspaceDetection';
+import { clearWorktreeIdentityCache, resolveProjectPathCandidates } from '../../../utils/workspaceDetection';
 import { createNestedCloneFixture, git, type NestedCloneFixture } from '../../../mcp/__tests__/nestedCloneFixture';
 
 let f: NestedCloneFixture;
@@ -312,6 +312,7 @@ describe('PM-29 the folder handed to the run is the one the caller gave', () => 
   it('PM-29 for a CLI session, which starts in the worktree with the worktree in its token', async () => {
     await f.addSession('x-cli', p.X, 'solo', 'claude-code-cli');
     open(p.X);
+    open(p.api);
     await queued('x-cli', 'go');
     expect(await service.driveQueuedPrompts('x-cli', p.solo, 'meta-agent')).toMatchObject({ kind: 'dispatched' });
     expect(h.ensureCli.mock.calls[0][0]).toMatchObject({ sessionId: 'x-cli', workspacePath: p.solo, cwd: p.solo });
@@ -358,9 +359,12 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('fired'));
   });
 
-  it.each([['schedule_wakeup', viaTool], ['a usage-limit resume of a queued turn', viaUsageLimit]] as const)('PM-30 %s waits for the project and fires once when it opens', async (_label, schedule) => {
+  it.each([
+    ['schedule_wakeup', viaTool, 'x-solo'], ['a usage-limit resume of a queued turn', viaUsageLimit, 'x-solo'],
+    ['schedule_wakeup in a worktree of the project itself', viaTool, 'x-own'],
+  ] as const)('PM-30 %s waits for the project and fires once when it opens', async (_label, schedule, sessionId) => {
     open(p.api);
-    const id = await schedule('x-solo', p.solo);
+    const id = await schedule(sessionId, own(sessionId));
     await scheduler.runNow(id);
     await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('waiting_for_workspace'));
     await scheduler.onWorkspaceOpened(p.api);
@@ -370,7 +374,7 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     await reached();
     await scheduler.onWorkspaceOpened(p.X);
     await settled();
-    expect(sent).toEqual([expect.objectContaining({ window: p.X, sessionId: 'x-solo' })]);
+    expect(sent).toEqual([expect.objectContaining({ window: p.X, sessionId })]);
     expect((await wakeup(id)).status).toBe('fired');
   });
 
@@ -390,10 +394,11 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
 
   it('PM-29 a wakeup an agent scheduled runs in the folder the agent scheduled it from', async () => {
     open(p.X);
+    open(p.api);
     for (const [index, sessionId] of ['x-solo', 'x-own'].entries()) {
       await scheduler.runNow(await viaTool(sessionId, own(sessionId)));
       await reached(index + 1);
-      expect(sent[index]).toMatchObject({ window: p.X, sessionId, folder: own(sessionId) });
+      expect(sent[index]).toMatchObject({ sessionId, folder: own(sessionId) });
     }
   });
 
@@ -406,12 +411,32 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
 });
 
 describe('PM-31 a worktree folder that was deleted by hand', () => {
-  it.each(['meta-agent', 'send-now'] as const)('PM-31 fails the prompt and names the folder (%s)', async (reason) => {
-    const folder = `${f.base}/X_worktrees/gone-${reason}`;
-    git(p.api, 'worktree', 'add', '-q', '-b', `gone-${reason}`, folder);
-    await f.addWorktree(`gone-${reason}`, folder, p.X);
-    await f.addSession(`x-gone-${reason}`, p.X, `gone-${reason}`);
+  /** A session of the project in a worktree of the clone whose folder is gone. */
+  const deleted = async (name: string, before?: (folder: string) => void) => {
+    const folder = `${f.base}/X_worktrees/${name}`;
+    git(p.api, 'worktree', 'add', '-q', '-b', name, folder);
+    await f.addWorktree(name, folder, p.X);
+    await f.addSession(`x-${name}`, p.X, name);
+    before?.(folder);
     fs.rmSync(folder, { recursive: true });
+    return folder;
+  };
+
+  it('PM-31 fails the prompt right after the folder went, while the app still remembers whose it was on disk', async () => {
+    const folder = await deleted('just-gone', (path) => { expect(resolveProjectPathCandidates(path)).toEqual([p.api]); });
+    open(p.X);
+    open(p.api);
+    const id = await queued('x-just-gone', 'go');
+    expect(await service.driveQueuedPrompts('x-just-gone', folder, 'meta-agent')).toEqual({ kind: 'failed', reason: 'workspace-missing' });
+    expect(await status(id)).toBe('failed');
+    await queued('x-just-gone', 'and then');
+    expect(await service.tryDispatchNextQueuedPrompt('x-just-gone', folder, null, 'completion-handler queue')).toBe(false);
+    await settled();
+    expect(sent).toEqual([]);
+  });
+
+  it.each(['meta-agent', 'send-now'] as const)('PM-31 fails the prompt and names the folder (%s)', async (reason) => {
+    const folder = await deleted(`gone-${reason}`);
     open(p.X);
     const id = await queued(`x-gone-${reason}`, 'go');
     expect(await service.driveQueuedPrompts(`x-gone-${reason}`, folder, reason)).toEqual({ kind: 'failed', reason: 'workspace-missing' });

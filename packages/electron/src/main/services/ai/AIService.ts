@@ -437,12 +437,15 @@ export class AIService {
       this.queueDriveService = new QueueDriveService({
         attempt: (input) => this.attemptQueueDrive(input),
         onSubtreeArchive,
-        onWindowAvailable: (workspacePath, listener, sessionId) =>
-          onWorkspaceWindowAvailable((availablePath) => {
-            void sessionWindowProject(sessionId, workspacePath).then((project) => {
-              if (availablePath === project) listener();
+        onWindowAvailable: (workspacePath, listener, sessionId) => {
+          // Looked up once per wait: windows report themselves very often.
+          const project = sessionWindowProject(sessionId, workspacePath);
+          return onWorkspaceWindowAvailable((availablePath) => {
+            void project.then((path) => {
+              if (availablePath === path) listener();
             });
-          }),
+          });
+        },
         onSessionIdle: (sessionId, listener) => {
           const stateManager = getSessionStateManager();
           const handler = (event: { sessionId: string }) => {
