@@ -253,6 +253,8 @@ describe('PM-20 an agent of the clone that gives the project\'s worktree as its 
           expect(await inputs(target)).not.toContain('from the clone');
         }
         await refused(call(token, claim, 'create_session', { prompt: 'go', worktreeId: 'solo' }));
+        expect(await ok(call(token, claim, 'list_spawned_sessions', {}))).toEqual([]);
+        if (shared && claim.sessionId !== sessionId) await refused(call(token, claim, 'spawn_session', { prompt: 'go' }), /not found/);
         await listsOnlyTheClones(call(token, claim, 'list_worktrees', {}));
         expect((await ok(call(token, claim, 'get_session_status', { sessionId: 'api-root' }))).sessionId).toBe('api-root');
       }
@@ -261,6 +263,10 @@ describe('PM-20 an agent of the clone that gives the project\'s worktree as its 
       expect((await call(token, { workspacePath: p.solo, sessionId: 'x-solo' }, 'get_session_status', { sessionId: 'x-root' })).status).toBe(403);
       expect(notifications).toEqual([]);
       expect(answered).toEqual([]);
+      // What it does spawn is the clone's, in the caller's own folder.
+      const spawned = await ok(call(token, claims[0], 'spawn_session', { prompt: 'go' }));
+      expect(await sessionRow(spawned.sessionId)).toMatchObject({ workspace_id: p.api, worktree_id: sessionId === 'api-fix' ? 'fix' : null });
+      await f.rows('DELETE FROM ai_sessions WHERE id = $1 RETURNING id', [spawned.sessionId]);
     });
   }
 });

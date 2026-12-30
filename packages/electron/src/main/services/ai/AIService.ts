@@ -530,6 +530,8 @@ export class AIService {
     } catch {
       return { kind: 'deferred', reason: 'db-not-ready' };
     }
+    // Read before the attempt, which must not yield between its busy check and the dispatch.
+    const windowProject = await sessionWindowProject(sessionId, workspacePath);
 
     return runQueueDriveAttempt<Electron.BrowserWindow>(
       {
@@ -545,11 +547,10 @@ export class AIService {
           || hasLiveInteractivePrompt(id),
         isCommitProposalInFlight,
         hasPendingProjectAsk: async (id) => (await queueStore.listPending(id)).some(isProjectAskPrompt),
-        resolveWindow: async (path, allowAutoOpen) => {
-          const project = await sessionWindowProject(sessionId, path);
-          if (!project) return { kind: 'terminal', reason: 'workspace-missing' };
-          return this.queueWindowResolver.resolve(project, { allowAutoOpen });
-        },
+        resolveWindow: async (_path, allowAutoOpen) =>
+          windowProject
+            ? this.queueWindowResolver.resolve(windowProject, { allowAutoOpen })
+            : { kind: 'terminal', reason: 'workspace-missing' },
         failAllPending: async (id, errorMessage) => {
           const failed = await queueStore.failAllPendingForSession(id, errorMessage);
           await this.publishQueueStateToSync(id);

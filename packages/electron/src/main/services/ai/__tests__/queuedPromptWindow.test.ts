@@ -392,6 +392,23 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     } finally { await f.rows("DELETE FROM ai_sessions WHERE id = 'api-solo' RETURNING id"); }
   });
 
+  it('PM-31 a wakeup for a worktree folder that was deleted runs nowhere, and its prompt names the folder', async () => {
+    const folder = `${f.base}/X_worktrees/gone-wakeup`;
+    git(p.api, 'worktree', 'add', '-q', '-b', 'gone-wakeup', folder);
+    await f.addWorktree('gone-wakeup', folder, p.X);
+    await f.addSession('x-gone-wakeup', p.X, 'gone-wakeup');
+    open(p.X);
+    const id = await viaTool('x-gone-wakeup', folder);
+    fs.rmSync(folder, { recursive: true });
+    await scheduler.runNow(id);
+    await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('waiting_for_workspace'));
+    const [row] = await h.queue.listForSession('x-gone-wakeup', { includeCompleted: true });
+    expect(row).toMatchObject({ status: 'failed', errorMessage: `Project folder is no longer available at ${folder}` });
+    await settled();
+    expect(sent).toEqual([]);
+    expect((await scheduler.cancel(id))?.status).toBe('cancelled');
+  });
+
   it('PM-29 a wakeup an agent scheduled runs in the folder the agent scheduled it from', async () => {
     open(p.X);
     open(p.api);
