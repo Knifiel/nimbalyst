@@ -57,7 +57,7 @@ export async function identifyMcpConnection(
  * repository's, such as that of a clone inside the project. That it is this
  * session's own is read from its database row: an agent can rearrange the disk.
  */
-function isOwnWorktree(session: ChatSession, workspacePath: string): boolean {
+export function isOwnWorktree(session: ChatSession, workspacePath: string): boolean {
   return session.worktreePath === workspacePath
     && !session.worktreeIsArchived
     && sameWorkspaceIdentity(session.worktreeProjectPath || session.workspacePath, session.workspacePath);

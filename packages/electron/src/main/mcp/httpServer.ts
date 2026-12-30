@@ -825,7 +825,8 @@ export function createSharedMcpServer(
               name,
               sessionId ?? "",
               workspacePath ?? "",
-              args
+              args,
+              principal
             );
             return { content: [{ type: "text", text }], isError: false };
           }
