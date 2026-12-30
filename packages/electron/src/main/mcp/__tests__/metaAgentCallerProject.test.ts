@@ -289,7 +289,9 @@ describe('PM-22 a session of the clone that was stored in the project\'s worktre
       await refused(either('send_prompt', { sessionId, prompt: 'from either' }));
       expect(await inputs(sessionId)).not.toContain('from either');
     }
-    // A session token proves its session, so the project's own session is not affected.
+  }));
+
+  it('PM-22b does not affect the project\'s session when its token proves which session it is', () => withMixedSession(false, async () => {
     expect((await ok(agent('x-solo', p.solo)('get_session_result', { sessionId: 'x-root' }))).sessionId).toBe('x-root');
   }));
 });
@@ -304,6 +306,7 @@ describe('PM-23 callers that keep the answer their folder gives', () => {
     await f.addSession('own-as-project', p.own);
     await f.addSession('attached-as-project', p.attached);
     await f.addSession('api-by-hand', p.api);
+    await f.addSession('b-solo', p.B, 'solo');
   });
 
   it.each([
@@ -319,6 +322,7 @@ describe('PM-23 callers that keep the answer their folder gives', () => {
     ['the clone\'s worktree opened as a project', 'solo-as-project', 'solo', 'api'],
     ['the project\'s worktree opened as a project', 'own-as-project', 'own', 'X'],
     ['a worktree made with git by hand', 'api-by-hand', 'byHand', 'api'],
+    ['a session of a third project that was stored in the clone\'s worktree', 'b-solo', 'solo', 'api'],
     ['a path with no calling session', '', 'solo', 'api'],
     ['a path with an unknown calling session', 'nobody', 'solo', 'api'],
   ] as const)('PM-23 %s', async (_label, sessionId, folder, project) => {
