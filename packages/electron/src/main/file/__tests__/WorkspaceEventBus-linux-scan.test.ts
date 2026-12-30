@@ -247,6 +247,9 @@ describe.skipIf(process.platform !== 'linux')('WorkspaceEventBus on Linux: watch
       await vi.waitFor(() => expect(Object.keys(handle.getWatched())).toContain(path.join(service, 'src')), { timeout: 10_000, interval: 20 });
       expect(listed).toEqual([[], [service]]);
       expect(recorded.handles).toHaveLength(1);
+      // chokidar lists a folder before it reads it, and reports no `add` for a file that read finds.
+      // It keeps the folder's closer once the read is over and the folder's own watch is armed.
+      await vi.waitFor(() => expect([...handle._closers.keys()]).toContain(path.join(service, 'src')), { timeout: 10_000, interval: 20 });
       const created = path.join(service, 'src', 'lib.ts');
       fs.writeFileSync(created, 'x');
       await vi.waitFor(() => expect(added).toContain(created), { timeout: 5_000, interval: 20 });
