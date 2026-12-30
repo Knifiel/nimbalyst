@@ -330,7 +330,7 @@ interface TryClaimAndDispatchNextQueuedPromptOptions {
   sessionId: string;
   source: string;
   startSession: DispatchClaimedQueuedPromptOptions['startSession'];
-  resolveLiveWindow?: (workspacePath: string) => Electron.BrowserWindow | null;
+  resolveLiveWindow?: (workspacePath: string) => Electron.BrowserWindow | null | Promise<Electron.BrowserWindow | null>;
   targetWindow: Electron.BrowserWindow | null;
   workspacePath: string;
   /** Session title for an agent row's origin label; undefined falls back to a short id. */
@@ -368,7 +368,7 @@ export async function tryClaimAndDispatchNextQueuedPrompt(
   const liveWindow =
     targetWindow && !targetWindow.isDestroyed()
       ? targetWindow
-      : resolveLiveWindow?.(workspacePath) ?? null;
+      : (await resolveLiveWindow?.(workspacePath)) ?? null;
 
   if (!liveWindow || liveWindow.isDestroyed()) {
     logInfo(`[AIService] ${source}: no live window available to continue queued prompts for session ${sessionId}`);

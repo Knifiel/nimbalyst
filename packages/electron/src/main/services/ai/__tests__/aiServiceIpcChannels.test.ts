@@ -962,7 +962,8 @@ describe('AIService queued instructions', () => {
       complete: vi.fn(async () => {}), fail: vi.fn(),
     };
     const recipient = vi.mocked(AISessionsRepository.get);
-    if (scenario === 'archived') {
+    // The session is read twice: for the project whose window takes the prompt, then for its provider.
+    for (let read = 0; read < 2; read++) if (scenario === 'archived') {
       recipient.mockResolvedValueOnce({ isArchived: true, provider: 'claude-code' } as NonNullable<Awaited<ReturnType<typeof recipient>>>);
     } else {
       recipient.mockRejectedValueOnce(new Error('session lookup unavailable'));

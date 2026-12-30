@@ -94,6 +94,7 @@ import {
   type DriveReason,
 } from './QueueDriveService';
 import { createWorkspaceWindowResolver } from './resolveWorkspaceWindow';
+import { sessionWindowProject } from './sessionWindowProject';
 import { isProjectAskPrompt, runQueueDriveAttempt } from './queueDriveAttempt';
 import { wakeParentAfterChildSettle } from './wakeParentAfterChildSettle';
 import { clearStuckRunningState } from './clearStuckRunningState';
@@ -436,9 +437,11 @@ export class AIService {
       this.queueDriveService = new QueueDriveService({
         attempt: (input) => this.attemptQueueDrive(input),
         onSubtreeArchive,
-        onWindowAvailable: (workspacePath, listener) =>
+        onWindowAvailable: (workspacePath, listener, sessionId) =>
           onWorkspaceWindowAvailable((availablePath) => {
-            if (availablePath === workspacePath) listener();
+            void sessionWindowProject(sessionId, workspacePath).then((project) => {
+              if (availablePath === project) listener();
+            });
           }),
         onSessionIdle: (sessionId, listener) => {
           const stateManager = getSessionStateManager();
@@ -539,8 +542,11 @@ export class AIService {
           || hasLiveInteractivePrompt(id),
         isCommitProposalInFlight,
         hasPendingProjectAsk: async (id) => (await queueStore.listPending(id)).some(isProjectAskPrompt),
-        resolveWindow: (path, allowAutoOpen) =>
-          this.queueWindowResolver.resolve(path, { allowAutoOpen }),
+        resolveWindow: async (path, allowAutoOpen) => {
+          const project = await sessionWindowProject(sessionId, path);
+          if (!project) return { kind: 'terminal', reason: 'workspace-missing' };
+          return this.queueWindowResolver.resolve(project, { allowAutoOpen });
+        },
         failAllPending: async (id, errorMessage) => {
           const failed = await queueStore.failAllPendingForSession(id, errorMessage);
           await this.publishQueueStateToSync(id);
@@ -990,6 +996,12 @@ export class AIService {
     return globalEnabled;
   }
 
+  /** The live window for a session whose turn has lost its own. */
+  private async findSessionWindow(sessionId: string, workspacePath: string): Promise<Electron.BrowserWindow | null> {
+    const project = await sessionWindowProject(sessionId, workspacePath);
+    return project ? findWindowByWorkspace(project) : null;
+  }
+
   private async continueQueuedPromptChain(
     sessionId: string,
     workspacePath: string,
@@ -999,7 +1011,7 @@ export class AIService {
     const liveWindow =
       targetWindow && !targetWindow.isDestroyed()
         ? targetWindow
-        : findWindowByWorkspace(workspacePath);
+        : await this.findSessionWindow(sessionId, workspacePath);
     if (!liveWindow || liveWindow.isDestroyed()) {
       logger.main.info(`[AIService] ${source}: no live window available to continue queued prompts for session ${sessionId}`);
       // Hand off instead of dropping the chain — the driver opens or waits for
@@ -1072,7 +1084,7 @@ export class AIService {
         this.continueQueuedPromptChain(nextSessionId, nextWorkspacePath, nextTargetWindow, nextSource),
       logError: (message, error) => logger.main.error(message, error),
       logInfo: (message) => logger.main.info(message),
-      resolveLiveWindow: findWindowByWorkspace,
+      resolveLiveWindow: (path) => this.findSessionWindow(sessionId, path),
       resolveSessionTitle: async (id) => (await AISessionsRepository.get(id))?.title ?? undefined,
       canBypassChainGuard: () => canDispatchIntoDrain(sessionId),
       isLeadTurnPending: () => isLeadTurnPending(sessionId),
