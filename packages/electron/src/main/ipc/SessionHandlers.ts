@@ -24,6 +24,7 @@ import { FEATURES, FeatureUsageService } from '../services/FeatureUsageService';
 import { SessionCommitService } from '../services/SessionCommitService';
 import { getSessionsForFile } from '../services/fileSessionLookup';
 import { normalizeSessionPhaseMetadataUpdate } from '../services/session/sessionPhaseTransition';
+import { sessionWorktreeRefusal } from '../services/session/sessionWorktreeRefusal';
 import { destroyProviderForArchivedSession } from '../services/ai/archiveSessionProviderLifecycle';
 import { resolveSessionModelSelection } from '../services/ai/sessionModelSelection';
 import { inheritedOwnership, stripOwnerControlledMetadata } from '../services/extensionSessions/sessionOwnership';
@@ -179,6 +180,12 @@ export async function registerSessionHandlers() {
                     : {}),
             };
             // console.log('[SessionHandlers] Creating session with payload:', JSON.stringify(createPayload));
+
+            const refusal = createPayload.worktreeId && await sessionWorktreeRefusal(createPayload.worktreeId, workspaceId);
+            if (refusal) {
+                console.warn(`[SessionHandlers] Not creating session ${session.id} in worktree ${createPayload.worktreeId}: ${refusal}`);
+                return { success: false, error: refusal, refusal };
+            }
 
             await AISessionsRepository.create(createPayload);
             // Tips gate on how many sessions the user has started. A workstream

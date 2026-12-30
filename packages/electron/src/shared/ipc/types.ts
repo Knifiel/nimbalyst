@@ -20,6 +20,8 @@ export interface SessionCreateResult {
   success: boolean;
   id?: string;
   error?: string;
+  /** Set when the session may not be made there: the reason, in words for the user. Any other `error` is raw. */
+  refusal?: string;
 }
 
 /**
