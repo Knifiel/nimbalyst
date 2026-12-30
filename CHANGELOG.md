@@ -27,8 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archiving or deleting a worktree no longer deletes a folder or branch its repository does not own (another repository's worktree, or a moved, copied, locked or nested checkout), and no longer prunes the repository's other worktrees.
 - Edits inside a repository cloned in the project and ignored by its `.gitignore` now reach the file tree and open editors, following that clone's own ignore rules.
 - Git repositories cloned inside a project and ignored by its `.gitignore` now get status badges and appear in the Git panel's repo picker and the title-bar branch menu.
-- Switching the GitHub panel to another repository closes the open pull request at once, so a comment, approval or merge can no longer go to the pull request with the same number in the other repository.
-- Choosing a repository without a GitHub remote in the GitHub panel no longer hides the panel's button and its Cmd+U shortcut, so another repository of the project can still be chosen.
 - Long sessions no longer freeze the chat while the agent is working: the transcript stops reloading its whole history on top of itself
 - Long sessions no longer stall the app after every tool call, and their file edits are linked to the tool calls that made them again
 - Several long agent sessions running at once no longer exhaust the app's memory while linking file edits to tool calls
