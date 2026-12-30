@@ -129,6 +129,7 @@ import {
   dispatchSessionContextTool,
 } from "./sessionContextServer";
 import { META_AGENT_TOOL_DEFS, dispatchMetaAgentTool } from "./metaAgentServer";
+import { resolveMetaAgentCallerWorkspace } from "./metaAgentCaller";
 import { PROJECT_ASK_TOOL_DEFS, PROJECT_ASK_TOOL_NAMES, dispatchProjectAskTool, mayAskProjects } from "./projectAskTools";
 import {
   buildSessionMetaToolSchemas,
@@ -824,9 +825,8 @@ export function createSharedMcpServer(
             const text = await dispatchMetaAgentTool(
               name,
               sessionId ?? "",
-              workspacePath ?? "",
-              args,
-              principal
+              await resolveMetaAgentCallerWorkspace(principal, sessionId ?? "", workspacePath ?? ""),
+              args
             );
             return { content: [{ type: "text", text }], isError: false };
           }

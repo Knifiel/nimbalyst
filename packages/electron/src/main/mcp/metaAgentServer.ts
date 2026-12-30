@@ -13,8 +13,7 @@ import type { OrchestrationMessageKind } from '@nimbalyst/runtime/ai/server/type
  * `setMetaAgentToolFns`.
  */
 
-import type { McpPrincipal } from "./mcpAuth";
-import { resolveMetaAgentCallerWorkspace } from "./metaAgentCaller";
+import { resolveCallerWorkspaceId } from "../utils/workspaceIdentity";
 
 type CreateSessionArgs = {
   title?: string;
@@ -567,9 +566,8 @@ export function getMetaAgentOpenAITools(): MetaAgentOpenAITool[] {
  *
  * `name` may carry the `mcp__nimbalyst-host__` prefix; it is stripped.
  * `workspaceId` is resolved to the caller's project via
- * resolveMetaAgentCallerWorkspace, so a worktree-rooted caller still lands on
- * the parent repo while keeping the spelling that repo was opened by (#1551).
- * `principal` is who the token proved is calling, where there is a token.
+ * resolveCallerWorkspaceId, so a worktree-rooted caller still lands on the
+ * parent repo while keeping the spelling that repo was opened by (#1551).
  *
  * Throws if the tool fns are not yet registered or the tool name is unknown.
  */
@@ -577,8 +575,7 @@ export async function dispatchMetaAgentTool(
   name: string,
   aiSessionId: string,
   workspaceId: string,
-  args: Record<string, unknown> | undefined,
-  principal?: McpPrincipal
+  args: Record<string, unknown> | undefined
 ): Promise<string> {
   if (!toolFns) {
     throw new Error("Meta-agent service not initialized");
@@ -589,7 +586,7 @@ export async function dispatchMetaAgentTool(
   // Sessions and windows are keyed by that spelling; the service still compares
   // identities rather than strings, so a caller whose alias cannot be
   // reconstructed here is matched against the stored path's identity instead.
-  const effectiveWorkspaceId = await resolveMetaAgentCallerWorkspace(principal, aiSessionId, workspaceId);
+  const effectiveWorkspaceId = resolveCallerWorkspaceId(workspaceId);
 
   switch (toolName) {
     case "list_worktrees":

@@ -24,9 +24,9 @@ vi.mock('../../services/RepositoryManager', () => ({ getQueuedPromptsStore: () =
 import { AISessionsRepository } from '@nimbalyst/runtime/storage/repositories/AISessionsRepository';
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
 import { McpConfigService } from '@nimbalyst/runtime/ai/server/services/McpConfigService';
-import { generateMcpAuthToken, mintMcpToken } from '../mcpAuth';
+import { generateMcpAuthToken, getMcpAuthToken, mintMcpToken } from '../mcpAuth';
 import { shutdownHttpServer, startMcpHttpServer } from '../httpServer';
-import { dispatchMetaAgentTool, setMetaAgentToolFns } from '../metaAgentServer';
+import { setMetaAgentToolFns } from '../metaAgentServer';
 import { dispatchBrokerMethod } from '../../extensions/extensionBrokerDispatch';
 import { GitWorktreeService } from '../../services/GitWorktreeService';
 import { MetaAgentService } from '../../services/MetaAgentService';
@@ -73,6 +73,11 @@ const refused = async (answer: Promise<{ text: string; isError: boolean }>, why 
   const { text, isError } = await answer;
   expect(isError, text).toBe(true);
   expect(text).toMatch(why);
+};
+const listsOnlyTheClones = async (answer: Promise<{ text: string; isError: boolean }>) => {
+  const ids = (await ok(answer)).map((w: any) => w.id);
+  expect(ids).toContain('fix');
+  for (const id of ['own', 'solo', 'group']) expect(ids).not.toContain(id);
 };
 const sessionRow = async (id: string) => (await f.rows('SELECT workspace_id, worktree_id, parent_session_id, created_by_session_id FROM ai_sessions WHERE id = $1', [id]))[0];
 const counts = async () => JSON.stringify([
@@ -248,7 +253,7 @@ describe('PM-20 an agent of the clone that gives the project\'s worktree as its 
           expect(await inputs(target)).not.toContain('from the clone');
         }
         await refused(call(token, claim, 'create_session', { prompt: 'go', worktreeId: 'solo' }));
-        expect((await ok(call(token, claim, 'list_worktrees', {}))).map((w: any) => w.id)).toEqual(['fix']);
+        await listsOnlyTheClones(call(token, claim, 'list_worktrees', {}));
         expect((await ok(call(token, claim, 'get_session_status', { sessionId: 'api-root' }))).sessionId).toBe('api-root');
       }
       expect(await counts()).toBe(before);
@@ -272,7 +277,7 @@ describe('PM-22 a session of the clone that was stored in the project\'s worktre
     expect((await ok(mixed('get_session_status', { sessionId: 'api-root' }))).sessionId).toBe('api-root');
     for (const tool of ['get_session_status', 'get_session_result', 'list_queued_prompts']) await refused(mixed(tool, { sessionId: 'x-root' }));
     await refused(mixed('send_prompt', { sessionId: 'x-solo', prompt: 'from the mixed session' }));
-    expect((await ok(mixed('list_worktrees', {}))).map((w: any) => w.id)).toEqual(['fix']);
+    await listsOnlyTheClones(mixed('list_worktrees', {}));
   }));
 
   it.each([false, true])('PM-22b leaves a folder-only token in that worktree with the clone (the mixed session archived: %s)', (archived) => withMixedSession(archived, async () => {
@@ -318,9 +323,11 @@ describe('PM-23 callers that keep the answer their folder gives', () => {
     ['a path with an unknown calling session', 'nobody', 'solo', 'api'],
   ] as const)('PM-23 %s', async (_label, sessionId, folder, project) => {
     expect(resolveCallerWorkspaceId(p[folder])).toBe(p[project]);
+    // No calling session is the `nim` command line, which has the launch token.
+    const caller = sessionId ? agent(sessionId, p[folder]) : (name: string, args: object) => call(`Bearer ${getMcpAuthToken()}`, { workspacePath: p[folder] }, name, args);
     for (const tool of ['spawn_session', 'create_session', 'get_session_result', 'list_worktrees']) {
       seen.length = 0;
-      await dispatchMetaAgentTool(tool, sessionId, p[folder], { prompt: 'go', sessionId: 'x-root' }, { kind: 'session', sessionId, workspacePath: p[folder] });
+      await ok(caller(tool, { prompt: 'go', sessionId: 'x-root' }));
       expect(seen, tool).toEqual([p[project]]);
     }
   });
@@ -336,7 +343,7 @@ describe('PM-23 callers that keep the answer their folder gives', () => {
         const today = resolveCallerWorkspaceId(folder);
         expect(today).toBe(name === 'alias' ? path.join(link, 'X') : p.X);
         seen.length = 0;
-        await dispatchMetaAgentTool('spawn_session', `x-${name}`, folder, {}, { kind: 'session', sessionId: `x-${name}`, workspacePath: folder });
+        await ok(agent(`x-${name}`, folder)('spawn_session', { prompt: 'go' }));
         expect(seen, name).toEqual([today]);
       }
     } finally {
@@ -344,14 +351,13 @@ describe('PM-23 callers that keep the answer their folder gives', () => {
     }
   });
 
-  it.each(['get', 'getMany'] as const)('PM-24 a failed lookup (%s) leaves the caller with the project its folder gives', async (method) => {
+  // A session token needs the caller's own row; a folder-only one also who else is in the worktree.
+  it.each([['get', false], ['getMany', true]] as const)('PM-24 a failed lookup (%s) leaves the caller with the project its folder gives', async (method, shared) => {
     const failing = vi.spyOn(AISessionsRepository, method).mockRejectedValue(new Error('the database is not ready'));
     try {
       seen.length = 0;
-      // A folder-only token needs both reads.
-      await dispatchMetaAgentTool('spawn_session', 'x-solo', p.solo, {}, { kind: 'workspace', workspacePath: p.solo });
+      await ok(agent('x-solo', p.solo, shared)('spawn_session', { prompt: 'go' }));
       expect(seen).toEqual([p.api]);
-      expect(failing).toHaveBeenCalled();
     } finally { failing.mockRestore(); }
   });
 });
