@@ -24,12 +24,7 @@
  */
 
 import * as path from 'path';
-import {
-  isWorktreePath,
-  resolveNestedCloneWorktreeProject,
-  resolveProjectPath,
-  resolveProjectPathCandidates,
-} from './workspaceDetection';
+import { isWorktreePath, resolveProjectPath, resolveProjectPathCandidates } from './workspaceDetection';
 
 function normalize(workspacePath: string): string {
   const normalized = path.normalize(workspacePath);
@@ -86,22 +81,6 @@ export function sameWorkspaceIdentity(
   const storedCandidates = resolveProjectPathCandidates(storedPath);
   const callerCandidates = resolveProjectPathCandidates(callerWorkspaceId);
   return storedCandidates.some((candidate) => callerCandidates.includes(candidate));
-}
-
-/**
- * `sameWorkspaceIdentity`, with the worktree of a clone nested in a project
- * counted as that project, the way the project's own worktrees are. Its git
- * metadata names the clone, so it keeps matching the clone too.
- * `resolveNestedCloneWorktreeProject` decides from disk which project that is.
- */
-export function belongToSameProject(
-  storedPath: string | null | undefined,
-  callerPath: string | null | undefined,
-): boolean {
-  const project = (workspacePath: string | null | undefined) =>
-    (workspacePath && resolveNestedCloneWorktreeProject(workspacePath)) || workspacePath;
-  return sameWorkspaceIdentity(storedPath, callerPath)
-    || sameWorkspaceIdentity(project(storedPath), project(callerPath));
 }
 
 /**

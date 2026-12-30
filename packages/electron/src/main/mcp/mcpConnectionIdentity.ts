@@ -4,8 +4,10 @@
  */
 
 import * as path from "path";
+import type { ChatSession } from "@nimbalyst/runtime/ai/adapters/sessionStore";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
-import { belongToSameProject } from "../utils/workspaceIdentity";
+import { resolveNestedCloneWorktreeProject } from "../utils/workspaceDetection";
+import { sameWorkspaceIdentity } from "../utils/workspaceIdentity";
 import type { McpPrincipal } from "./mcpAuth";
 
 export type McpConnectionIdentity =
@@ -23,7 +25,7 @@ export async function identifyMcpConnection(
   if (
     claimed.workspacePath &&
     principal.workspacePath &&
-    !belongToSameProject(principal.workspacePath, claimed.workspacePath)
+    !sameWorkspaceIdentity(principal.workspacePath, claimed.workspacePath)
   ) {
     return refuse("This token belongs to a different project");
   }
@@ -39,11 +41,26 @@ export async function identifyMcpConnection(
 
   if (claimed.sessionId) {
     const session = await AISessionsRepository.get(claimed.sessionId);
-    if (session?.workspacePath && !belongToSameProject(session.workspacePath, principal.workspacePath)) {
+    if (
+      session?.workspacePath &&
+      !sameWorkspaceIdentity(session.workspacePath, principal.workspacePath) &&
+      !isOwnWorktree(session, principal.workspacePath)
+    ) {
       return refuse("That session belongs to a different project");
     }
   }
   return { ok: true, workspacePath, sessionId: claimed.sessionId };
+}
+
+/**
+ * A worktree session's token names its worktree, which git may know as another
+ * repository's, such as that of a clone inside the project. That it is this
+ * session's own is read from its database row: an agent can rearrange the disk.
+ */
+function isOwnWorktree(session: ChatSession, workspacePath: string): boolean {
+  return session.worktreePath === workspacePath
+    && !session.worktreeIsArchived
+    && sameWorkspaceIdentity(session.worktreeProjectPath || session.workspacePath, session.workspacePath);
 }
 
 /**
@@ -75,7 +92,10 @@ export async function identifyPermissionRequest(
 function isInsideProject(directory: string, project: string): boolean {
   if (!path.isAbsolute(directory)) return false;
   for (let dir = path.normalize(directory); ; dir = path.dirname(dir)) {
-    if (belongToSameProject(dir, project)) return true;
+    if (sameWorkspaceIdentity(dir, project)) return true;
+    // Only the reported directory is resolved this way. Doing it to the token's
+    // side would let an agent move its own worktree into another project.
+    if (sameWorkspaceIdentity(resolveNestedCloneWorktreeProject(dir), project)) return true;
     if (dir === path.dirname(dir)) return false;
   }
 }

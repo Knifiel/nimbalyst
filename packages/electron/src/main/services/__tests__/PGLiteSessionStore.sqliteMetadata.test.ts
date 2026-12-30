@@ -23,6 +23,7 @@ vi.mock('../ai/sessionHostAttribution', () => ({ getLocalHostDeviceId: () => 'de
 vi.mock('@nimbalyst/runtime/storage/repositories/AISessionsRepository', () => ({ AISessionsRepository: { get: vi.fn(), getStore: vi.fn(), updateMetadata: vi.fn() } }));
 import { SQLiteDatabase } from '../../database/sqlite/SQLiteDatabase';
 import { createPGLiteSessionStore } from '../PGLiteSessionStore';
+import { createWorktreeStore } from '../WorktreeStore';
 import { createSQLiteStoreAdapter } from '../../database/sqlite/SQLiteStoreAdapter';
 import { projectSessionList } from '../../ipc/sessionListProjection';
 import { sessionListMetadata } from '../../../renderer/store/atoms/sessionListMetadata';
@@ -70,6 +71,21 @@ it('merges overlapping metadata updates without losing either key', async () => 
   const metadata = JSON.parse(rows[0].metadata);
   expect(metadata).toMatchObject({ tags: ['ai'], hasPendingPrompt: true, tokenUsage: { totalTokens: 5 }, phase: 'implementing' });
   expect(metadata.activity).toHaveLength(1);
+});
+
+// The MCP server lets a token that names this worktree act for the session on the strength of these.
+it('answers whose worktree a session runs in, and whether that worktree is archived', async () => {
+  const store = createPGLiteSessionStore(sqlite);
+  const worktrees = createWorktreeStore(sqlite);
+  await worktrees.create({ id: 'w', name: 'fix', path: '/p_worktrees/fix', branch: 'fix', baseBranch: 'main', projectPath: '/p', createdAt: 1 });
+  await store.create({ id: 's1', provider: 'opencode', workspaceId: '/p', worktreeId: 'w' });
+  const answered = async () => {
+    const session = await store.get('s1');
+    return [session?.worktreePath, session?.worktreeProjectPath, session?.worktreeIsArchived, session?.isArchived];
+  };
+  expect(await answered()).toEqual(['/p_worktrees/fix', '/p', false, false]);
+  await worktrees.updateArchived('w', true);
+  expect(await answered()).toEqual(['/p_worktrees/fix', '/p', true, false]);
 });
 
 it('archives every descendant and lifts children transactionally when deleting an interior session', async () => {

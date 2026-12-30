@@ -537,6 +537,7 @@ export interface SessionData {
   worktreeId?: string;  // ID of the associated worktree
   worktreePath?: string;  // Path to the worktree directory
   worktreeProjectPath?: string;  // Path to the parent project (for permission lookups)
+  worktreeIsArchived?: boolean;  // Whether the worktree's own row is archived; set by the store's get()
 
   // Hierarchical session support (workstreams)
   // parent_session_id = hierarchical containment (child sessions within a workstream)
