@@ -24,6 +24,8 @@ export interface SessionWakeup {
   id: string;
   sessionId: string;
   workspaceId: string;
+  /** The path its run starts with; unset on rows from before it was stored, which run with workspaceId. */
+  runPath?: string;
   prompt: string;
   reason: string | null;
   fireAt: number; // epoch ms
@@ -36,7 +38,10 @@ export interface SessionWakeup {
 export interface CreateSessionWakeupInput {
   id: string;
   sessionId: string;
+  /** The project whose window it waits for. */
   workspaceId: string;
+  /** The path its run starts with, when that is not workspaceId. */
+  runPath?: string;
   prompt: string;
   reason?: string;
   fireAt: Date | number; // Date or epoch ms
@@ -88,6 +93,7 @@ function rowToWakeup(row: any): SessionWakeup {
     id: row.id,
     sessionId: row.session_id,
     workspaceId: row.workspace_id,
+    runPath: row.run_path ?? undefined,
     prompt: row.prompt,
     reason: row.reason ?? null,
     fireAt: toMillis(row.fire_at)!,
@@ -127,8 +133,8 @@ export function createPGLiteSessionWakeupsStore(
 
       const { rows } = await db.query<any>(
         `INSERT INTO ai_session_wakeups
-           (id, session_id, workspace_id, prompt, reason, fire_at, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+           (id, session_id, workspace_id, prompt, reason, fire_at, status, run_path)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)
          RETURNING *`,
         [
           input.id,
@@ -137,6 +143,7 @@ export function createPGLiteSessionWakeupsStore(
           input.prompt,
           input.reason ?? null,
           fireAt,
+          input.runPath ?? null,
         ],
       );
 

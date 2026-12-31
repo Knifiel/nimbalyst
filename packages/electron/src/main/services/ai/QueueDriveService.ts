@@ -68,7 +68,7 @@ export interface QueueDriveDeps {
     projectAsk?: boolean;
   }): Promise<DriveOutcome>;
   /** Fire once a window for this workspace exists. Returns an unsubscribe. */
-  onWindowAvailable(workspacePath: string, listener: () => void): () => void;
+  onWindowAvailable(workspacePath: string, listener: () => void, sessionId: string): () => void;
   /** Fire once this session leaves the running state. Returns an unsubscribe. */
   onSessionIdle(sessionId: string, listener: () => void): () => void;
   onSubtreeArchive?(listener: (ids: string[], archived: boolean) => Promise<void>): () => void;
@@ -377,7 +377,7 @@ export class QueueDriveService {
     let unsubscribe: (() => void) | undefined;
     switch (blocked) {
       case 'no-window':
-        unsubscribe = this.deps.onWindowAvailable(state.workspacePath, fire);
+        unsubscribe = this.deps.onWindowAvailable(state.workspacePath, fire, sessionId);
         break;
       case 'session-busy':
         unsubscribe = this.deps.onSessionIdle(sessionId, fire);

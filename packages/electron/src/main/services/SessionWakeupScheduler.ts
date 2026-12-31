@@ -287,7 +287,7 @@ export class SessionWakeupScheduler {
     try {
       const result = await this.deps.executor({
         sessionId: row.sessionId,
-        workspacePath: row.workspaceId,
+        workspacePath: row.runPath ?? row.workspaceId,
         prompt: row.prompt,
         isStopped,
       });

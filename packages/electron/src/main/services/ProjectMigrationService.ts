@@ -452,6 +452,7 @@ export class ProjectMigrationService {
       ['document_history', 'workspace_id', 'id', true],
       ['tracker_items', 'workspace', 'id', false],
       ['ai_session_wakeups', 'workspace_id', 'id', false],
+      ['ai_session_wakeups', 'run_path', 'id', false],
       ['tracker_transactions', 'workspace_path', 'client_mutation_id', false],
       ['worktrees', 'workspace_id', 'id', false],
       ['worktrees', 'path', 'id', false],

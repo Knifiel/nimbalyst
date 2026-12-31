@@ -17,6 +17,7 @@ import * as fs from 'fs/promises';
 import { AgentMessagesRepository } from '@nimbalyst/runtime/storage/repositories/AgentMessagesRepository';
 import { getProviderApiKeyFromSettings } from '../utils/store';
 import { logger } from '../utils/logger';
+import { resolveMetaAgentCallerWorkspace } from '../mcp/metaAgentCaller';
 import { dispatchMetaAgentTool } from '../mcp/metaAgentServer';
 import { dispatchDevAgentTool } from '../mcp/devAgentTools';
 import { registerBackendTools } from '../mcp/backendToolRegistry';
@@ -117,7 +118,7 @@ export async function dispatchBrokerMethod(
       const text = await dispatchMetaAgentTool(
         payload.name,
         payload.sessionId,
-        payload.workspacePath ?? ctx.workspacePath,
+        await resolveMetaAgentCallerWorkspace(undefined, payload.sessionId, payload.workspacePath ?? ctx.workspacePath),
         payload.args
       );
       const result: BrokerResults['toolExecutor'] = { result: text };

@@ -194,6 +194,31 @@ describe('ProjectMigrationService.migrateDatabase (SQLite backend)', () => {
     const txn = await sqlite.query<{ workspace_path: string }>(`SELECT workspace_path FROM tracker_transactions WHERE client_mutation_id = $1`, ['m1']);
     expect(txn.rows[0].workspace_path).toBe(newPath);
   });
+
+  it('moves the path a wakeup runs with, for the project and for its worktree, and puts it back', async () => {
+    const oldTree = `${oldPath}_worktrees/task`;
+    const newTree = `${newPath}_worktrees/task`;
+    for (const [id, runPath] of [['w-project', oldPath], ['w-tree', oldTree], ['w-before', null]]) {
+      await sqlite.query(
+        `INSERT INTO ai_session_wakeups (id, session_id, workspace_id, run_path, prompt, fire_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        [id, 's1', oldPath, runPath, 'check the build', '2030-01-01T00:00:00.000Z'],
+      );
+    }
+    const rows = async () => (await sqlite.query('SELECT id, workspace_id, run_path FROM ai_session_wakeups ORDER BY id')).rows;
+    const before = await rows();
+    const service = new ProjectMigrationService(sqlite as any) as any;
+    const undo: any[] = [];
+
+    await service.migrateDatabase(oldPath, newPath, undo);
+    await service.migrateDatabase(oldTree, newTree, undo);
+    expect(await rows()).toEqual([
+      { id: 'w-before', workspace_id: newPath, run_path: null },
+      { id: 'w-project', workspace_id: newPath, run_path: newPath },
+      { id: 'w-tree', workspace_id: newPath, run_path: newTree },
+    ]);
+    expect(await service.undoRecordMoves(undo, [])).toBe(true);
+    expect(await rows()).toEqual(before);
+  });
 });
 
 describe('ProjectMigrationService.moveProject with worktrees (SQLite backend)', () => {
