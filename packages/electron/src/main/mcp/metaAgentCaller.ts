@@ -2,6 +2,7 @@
 
 import type { ChatSession } from "@nimbalyst/runtime/ai/adapters/sessionStore";
 import { AISessionsRepository } from "@nimbalyst/runtime/storage/repositories/AISessionsRepository";
+import { canonicalWorktreePath } from "../services/worktreeOwnership";
 import { resolveCallerWorkspaceId, sameWorkspaceIdentity } from "../utils/workspaceIdentity";
 import type { McpPrincipal } from "./mcpAuth";
 import { isOwnWorktree } from "./mcpConnectionIdentity";
@@ -27,7 +28,7 @@ export async function resolveMetaAgentCallerWorkspace(
     if (!session?.workspacePath || !isOwnWorktree(session, workspacePath)) return fromFolder;
     if (sameWorkspaceIdentity(session.workspacePath, fromFolder)) return fromFolder;
     // Only a session token proves which session is calling. Any other caller
-    // claims one, and a session of the clone in this worktree could claim ours.
+    // claims one, and an agent of another project in this folder could claim ours.
     if (principal?.kind !== "session" && (await isSharedWithAnotherProject(session))) return fromFolder;
     return session.workspacePath;
   } catch (error) {
@@ -36,11 +37,20 @@ export async function resolveMetaAgentCallerWorkspace(
   }
 }
 
-/** Is a session of another project, archived ones included, recorded in this session's worktree? */
+/**
+ * Does a session of another project, archived ones included, work in this
+ * session's worktree folder? One can be recorded in the worktree. Others have
+ * no worktree row: the folder was opened as a project of its own, by any spelling.
+ */
 async function isSharedWithAnotherProject(session: ChatSession): Promise<boolean> {
   const { getDatabase } = await import("../database/initialize");
   const { createWorktreeStore } = await import("../services/WorktreeStore");
-  const ids = await createWorktreeStore(getDatabase()).getWorktreeSessions(session.worktreeId!);
+  const db = getDatabase();
+  const ids = await createWorktreeStore(db).getWorktreeSessions(session.worktreeId!);
   const sessions = await AISessionsRepository.getMany(ids);
-  return sessions.some((other) => !sameWorkspaceIdentity(other.workspacePath, session.workspacePath));
+  if (sessions.some((other) => !sameWorkspaceIdentity(other.workspacePath, session.workspacePath))) return true;
+
+  const { rows: projects } = await db.query<{ workspace_id: string }>("SELECT DISTINCT workspace_id FROM ai_sessions");
+  const folder = canonicalWorktreePath(session.worktreePath!);
+  return projects.some((project) => canonicalWorktreePath(project.workspace_id) === folder);
 }
