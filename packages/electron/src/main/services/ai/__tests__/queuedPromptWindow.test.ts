@@ -392,17 +392,19 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     } finally { await f.rows("DELETE FROM ai_sessions WHERE id = 'api-solo' RETURNING id"); }
   });
 
-  it('PM-31 a wakeup for a worktree folder that was deleted runs nowhere, and its prompt names the folder', async () => {
-    const folder = `${f.base}/X_worktrees/gone-wakeup`;
-    git(p.api, 'worktree', 'add', '-q', '-b', 'gone-wakeup', folder);
-    await f.addWorktree('gone-wakeup', folder, p.X);
-    await f.addSession('x-gone-wakeup', p.X, 'gone-wakeup');
+  it.each([
+    ['a wakeup', viaTool, 'gone-wakeup'], ['a usage-limit resume of a queued turn', viaUsageLimit, 'gone-resume'],
+  ] as const)('PM-31 %s for a worktree folder that was deleted runs nowhere, and its prompt names the folder', async (_label, schedule, name) => {
+    const folder = `${f.base}/X_worktrees/${name}`;
+    git(p.api, 'worktree', 'add', '-q', '-b', name, folder);
+    await f.addWorktree(name, folder, p.X);
+    await f.addSession(`x-${name}`, p.X, name);
     open(p.X);
-    const id = await viaTool('x-gone-wakeup', folder);
+    const id = await schedule(`x-${name}`, folder);
     fs.rmSync(folder, { recursive: true });
     await scheduler.runNow(id);
     await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('waiting_for_workspace'));
-    const [row] = await h.queue.listForSession('x-gone-wakeup', { includeCompleted: true });
+    const [row] = await h.queue.listForSession(`x-${name}`, { includeCompleted: true });
     expect(row).toMatchObject({ status: 'failed', errorMessage: `Project folder is no longer available at ${folder}` });
     await settled();
     expect(sent).toEqual([]);
