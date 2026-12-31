@@ -350,6 +350,7 @@ export function runMigrations(db: SqliteDatabase, schemaDir: string): MigrationR
 export function getForkMigrations(schemaDir: string): Migration[] {
   return [
     { version: 1001, name: 'worktree_groups', sqlFile: path.join(schemaDir, '1001_worktree_groups.sql') },
+    { version: 1002, name: 'wakeup_run_path', sqlFile: path.join(schemaDir, '1002_wakeup_run_path.sql') },
   ];
 }
 

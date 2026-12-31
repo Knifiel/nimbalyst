@@ -3317,6 +3317,19 @@ class PGLiteWorker {
       throw error;
     }
 
+    // Migration: the path a wakeup's run starts with (fork-only schema version 1002).
+    // Mirror of SQLite migration 1002_wakeup_run_path.sql -- keep in sync.
+    // A nullable column, IF NOT EXISTS, so rerunning it every launch is safe.
+    try {
+      await this.db.exec(`
+        ALTER TABLE ai_session_wakeups ADD COLUMN IF NOT EXISTS run_path TEXT;
+      `);
+      console.log('[PGLite Worker] wakeup run path migration applied');
+    } catch (error) {
+      console.error('[PGLite Worker] Failed to apply the wakeup run path migration:', error);
+      throw error;
+    }
+
     // Migration: team-shared tracker saved views (schema version 28).
     // Mirror of SQLite migration 0028_tracker_shared_saved_views.sql.
     // Payload is stored as TEXT (not JSONB) so the row round-trips byte-for-byte

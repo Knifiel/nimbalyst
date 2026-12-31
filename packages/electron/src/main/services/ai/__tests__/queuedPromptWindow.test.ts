@@ -415,15 +415,63 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     for (const [index, sessionId] of ['x-solo', 'x-own'].entries()) {
       await scheduler.runNow(await viaTool(sessionId, own(sessionId)));
       await reached(index + 1);
-      expect(sent[index]).toMatchObject({ sessionId, folder: own(sessionId) });
+      expect(sent[index]).toMatchObject({ window: p.X, sessionId, folder: own(sessionId) });
     }
   });
 
-  it('PM-29 a resume of a turn the person sent from the window runs with the project, as that turn did', async () => {
+  // Started from its terminal, a CLI gives its tools the project; started by the queue, its worktree.
+  it.each([
+    ['its terminal', 'own', 'X'], ['its terminal', 'solo', 'X'], ['the queue', 'own', 'own'], ['the queue', 'solo', 'solo'],
+  ] as const)('PM-29 a wakeup of a CLI session started from %s in %s starts it with the path the agent scheduled it from', async (_label, worktree, from) => {
+    const sessionId = `x-cli-wakeup-${worktree}-${from}`;
+    await f.addSession(sessionId, p.X, worktree, 'claude-code-cli');
     open(p.X);
-    await scheduler.runNow(await viaUsageLimit('x-solo', p.X));
+    open(p.api);
+    const id = await viaTool(sessionId, p[from]);
+    await scheduler.runNow(id);
+    await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('fired'));
+    expect(h.ensureCli.mock.calls.map(([input]) => input)).toEqual([expect.objectContaining({ sessionId, workspacePath: p[from], cwd: p[worktree] })]);
+  });
+
+  it.each([
+    ['the person sent from the window', 'x-solo', 'X'], ['the person sent from the window', 'x-own', 'X'],
+    ['the queue sent', 'x-solo', 'solo'], ['the queue sent', 'x-own', 'own'],
+  ] as const)('PM-29 a usage-limit resume of a turn %s (%s) runs with the path of that turn', async (_label, sessionId, from) => {
+    open(p.X);
+    await scheduler.runNow(await viaUsageLimit(sessionId, p[from]));
     await reached();
-    expect(sent[0]).toMatchObject({ window: p.X, sessionId: 'x-solo', folder: p.X });
+    expect(sent[0]).toMatchObject({ window: p.X, sessionId, folder: p[from] });
+  });
+
+  describe('a wakeup stored before its run path was', () => {
+    /** The row as it was written then: one path, the one it was scheduled from. */
+    const stored = async (sessionId: string, workspacePath: string) => {
+      const id = `before-${sessionId}-${Math.random()}`;
+      await f.rows(`INSERT INTO ai_session_wakeups (id, session_id, workspace_id, prompt, fire_at) VALUES ($1, $2, $3, 'wake up', $4) RETURNING id`, [id, sessionId, workspacePath, new Date(Date.now() + 3_600_000)]);
+      return id;
+    };
+
+    it.each([['x-root', 'X'], ['x-own', 'own'], ['x-own', 'X']] as const)('W-1 of %s, scheduled from %s, runs with that path', async (sessionId, from) => {
+      open(p.X);
+      const id = await stored(sessionId, p[from]);
+      await scheduler.runNow(id);
+      await reached();
+      expect(sent[0]).toMatchObject({ window: p.X, sessionId, folder: p[from] });
+      await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('fired'));
+    });
+
+    it('W-1 waits for a window of the path in its row', async () => {
+      const id = await stored('x-own', p.own);
+      await scheduler.runNow(id);
+      await vi.waitFor(async () => expect((await wakeup(id)).status).toBe('waiting_for_workspace'));
+      open(p.X);
+      await scheduler.onWorkspaceOpened(p.X);
+      await settled();
+      expect(sent).toEqual([]);
+      await scheduler.runNow(id);
+      await reached();
+      expect(sent).toEqual([expect.objectContaining({ window: p.X, sessionId: 'x-own', folder: p.own })]);
+    });
   });
 });
 

@@ -12,7 +12,7 @@ import { SessionWakeupScheduler } from './SessionWakeupScheduler';
 
 export interface CreateWakeupRequest {
   sessionId: string;
-  /** The path of the turn; the session's project, whose window it waits for, is what gets stored. */
+  /** The path of the turn, which its run starts with; it waits for the window of the session's project. */
   workspacePath: string;
   prompt: string;
   reason: string;
@@ -28,6 +28,7 @@ export async function createSessionWakeup(
     id: `wakeup-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
     sessionId: request.sessionId,
     workspaceId: session?.workspacePath || request.workspacePath,
+    runPath: request.workspacePath,
     prompt: request.prompt,
     reason: request.reason,
     fireAt: request.fireAt,

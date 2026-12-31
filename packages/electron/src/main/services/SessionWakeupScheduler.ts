@@ -38,7 +38,6 @@ export type WakeupExecutor = (args: {
   sessionId: string;
   workspacePath: string;
   prompt: string;
-  reason?: string | null;
   /** True once a user Stop has run on the session since this wakeup began firing (#1744). */
   isStopped?: () => boolean;
 }) => Promise<{ triggered: boolean; stopped?: boolean }>;
@@ -288,9 +287,8 @@ export class SessionWakeupScheduler {
     try {
       const result = await this.deps.executor({
         sessionId: row.sessionId,
-        workspacePath: row.workspaceId,
+        workspacePath: row.runPath ?? row.workspaceId,
         prompt: row.prompt,
-        reason: row.reason,
         isStopped,
       });
 

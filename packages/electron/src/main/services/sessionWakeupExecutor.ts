@@ -1,6 +1,4 @@
 import type { WakeupExecutor } from './SessionWakeupScheduler';
-import { sessionRunFolder } from './ai/sessionWindowProject';
-import { USAGE_LIMIT_RESUME_REASON } from './ai/usageLimitAutoResume';
 
 export interface SessionWakeupExecutorDeps {
   queueWakeupPrompt(sessionId: string, prompt: string): Promise<{ id: string }>;
@@ -19,19 +17,14 @@ export interface SessionWakeupExecutorDeps {
  * stopped and never driven. The scheduler then records the wakeup cancelled.
  */
 export function createSessionWakeupExecutor(deps: SessionWakeupExecutorDeps): WakeupExecutor {
-  return async ({ sessionId, workspacePath, prompt, reason, isStopped }) => {
-    // The row holds the project. An agent that scheduled its own wakeup goes on
-    // in the folder it was working in.
-    const runFolder = reason === USAGE_LIMIT_RESUME_REASON
-      ? workspacePath
-      : await sessionRunFolder(sessionId, workspacePath);
+  return async ({ sessionId, workspacePath, prompt, isStopped }) => {
     if (isStopped?.()) return { triggered: false, stopped: true };
     const queued = await deps.queueWakeupPrompt(sessionId, prompt);
     if (isStopped?.()) {
       await deps.stopQueuedPrompt(queued.id);
       return { triggered: false, stopped: true };
     }
-    const outcome = await deps.drive(sessionId, runFolder);
+    const outcome = await deps.drive(sessionId, workspacePath);
     // A deferred outcome still counts as triggered: the queue driver owns the
     // retry from here. Reporting false would send the row back to
     // waiting-for-workspace, and re-firing would queue a second copy (#962).
