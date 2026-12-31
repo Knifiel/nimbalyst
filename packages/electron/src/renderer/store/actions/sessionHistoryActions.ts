@@ -754,6 +754,9 @@ export const createNewWorktreeSessionActionAtom = atom(
   },
 );
 
+/** Main will not make this session. The message is its reason, written for the user. */
+export class SessionRefusedError extends Error {}
+
 /**
  * Internal: create a session inside an existing worktree. Returns the new
  * session id, throws on failure. Used by `addSessionToWorktreeActionAtom`
@@ -767,19 +770,15 @@ export const createWorktreeSessionCoreActionAtom = atom(
     if (!workspacePath || typeof window === 'undefined' || !window.electronAPI) return null;
 
     const defaultModel = get(defaultAgentModelAtom);
-    const worktreeResult = await window.electronAPI.invoke('worktree:get', worktreeId);
-    if (!worktreeResult?.worktree) throw new Error('Worktree not found');
-
-    const worktree = worktreeResult.worktree;
     const sessionId = crypto.randomUUID();
     const provider = resolveProviderFromModel(defaultModel);
-    const result = await window.electronAPI.invoke('sessions:create', {
+    const result: SessionCreateResult = await window.electronAPI.invoke('sessions:create', {
       session: {
         id: sessionId,
         provider,
         model: defaultModel,
         title: 'New Session',
-        worktreeId: worktree.id,
+        worktreeId,
       },
       workspaceId: workspacePath,
       launchSource: 'worktree' satisfies SessionLaunchSource,
@@ -799,13 +798,13 @@ export const createWorktreeSessionCoreActionAtom = atom(
         isArchived: false,
         isPinned: false,
         parentSessionId: null,
-        worktreeId: worktree.id,
+        worktreeId,
         childCount: 0,
         uncommittedCount: 0,
       });
       set(workstreamStateAtom(result.id), {
         type: 'worktree',
-        worktreeId: worktree.id,
+        worktreeId,
       });
       set(setSelectedWorkstreamAtom, {
         workspacePath,
@@ -814,6 +813,7 @@ export const createWorktreeSessionCoreActionAtom = atom(
       return result.id;
     }
 
+    if (result.refusal) throw new SessionRefusedError(result.refusal);
     throw new Error(result.error || 'Failed to create session');
   },
 );

@@ -332,6 +332,19 @@ describe('the worktree of a clone inside the project', () => {
     }
   });
 
+  // The app never writes one, and only the project's own identity check looks past it.
+  it('PM-14 is not named by a token path with a trailing slash, as the project and its own worktree are', async () => {
+    const [project, own, fix] = [at('work'), at('work_worktrees', 'own'), at('work_worktrees', 'fix')];
+    link(project, own);
+    clearWorktreeIdentityCache();
+    Object.assign(h.sessions.mine, row(fix));
+    const claim = (workspacePath: string) => connect(shared(workspacePath), { workspacePath, sessionId: 'mine' });
+    for (const [workspacePath, slashed] of [[project, 200], [own, 200], [fix, 403]] as const) {
+      expect(await claim(workspacePath), workspacePath).toBe(200);
+      expect(await claim(`${workspacePath}/`), `${workspacePath}/`).toBe(slashed);
+    }
+  });
+
   // An agent of the clone can write everything this changes on disk: the clone and its own worktrees folder.
   it('does not become the project by being moved on disk', async () => {
     const [project, clone, own] = [at('work'), at('work', 'api'), at('work', 'api_worktrees', 'own')];
