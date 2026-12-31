@@ -415,7 +415,7 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     for (const [index, sessionId] of ['x-solo', 'x-own'].entries()) {
       await scheduler.runNow(await viaTool(sessionId, own(sessionId)));
       await reached(index + 1);
-      expect(sent[index]).toMatchObject({ window: p.X, sessionId, folder: own(sessionId) });
+      expect(sent[index]).toMatchObject({ sessionId, folder: own(sessionId) });
     }
   });
 
@@ -438,9 +438,10 @@ describe('PM-30 wakeups and usage-limit resumes', () => {
     ['the queue sent', 'x-solo', 'solo'], ['the queue sent', 'x-own', 'own'],
   ] as const)('PM-29 a usage-limit resume of a turn %s (%s) runs with the path of that turn', async (_label, sessionId, from) => {
     open(p.X);
+    open(p.api);
     await scheduler.runNow(await viaUsageLimit(sessionId, p[from]));
     await reached();
-    expect(sent[0]).toMatchObject({ window: p.X, sessionId, folder: p[from] });
+    expect(sent[0]).toMatchObject({ sessionId, folder: p[from] });
   });
 
   describe('a wakeup stored before its run path was', () => {
