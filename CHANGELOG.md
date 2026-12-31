@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archiving or deleting a worktree no longer deletes a folder or branch its repository does not own (another repository's worktree, or a moved, copied, locked or nested checkout), and no longer prunes the repository's other worktrees.
 - Edits inside a repository cloned in the project and ignored by its `.gitignore` now reach the file tree and open editors, following that clone's own ignore rules.
 - Git repositories cloned inside a project and ignored by its `.gitignore` now get status badges and appear in the Git panel's repo picker and the title-bar branch menu.
+- Picking a branch in the Git panel that is checked out in another project's worktree no longer creates a session in that worktree. A message now says which project to open, or that the branch's worktree was archived or is no longer recorded.
+- A wakeup scheduled from a worktree session now fires when its project is opened after the wakeup came due, instead of never firing.
 - Long sessions no longer freeze the chat while the agent is working: the transcript stops reloading its whole history on top of itself
 - Long sessions no longer stall the app after every tool call, and their file edits are linked to the tool calls that made them again
 - Several long agent sessions running at once no longer exhaust the app's memory while linking file edits to tool calls
