@@ -141,8 +141,9 @@ describe.each([
       'toolExecutor', { name: 'spawn_session', sessionId: outer, workspacePath: p[name], args: { prompt: 'go' } },
       { extensionId: 'e', moduleId: 'm', workspacePath: p[name] } as any,
     );
+    const before = (await madeBy(outer)).length;
     await expect(spawn()).rejects.toThrow(/not found/);
-    expect(await madeBy(outer)).toHaveLength(0);
+    expect(await madeBy(outer)).toHaveLength(before);
   }));
 
   it('D11 a token that proves the project\'s session still acts for the project', () => withFolderProject(async () => {
